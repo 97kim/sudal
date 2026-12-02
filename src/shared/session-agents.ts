@@ -16,9 +16,14 @@ export interface SessionAgent {
   background?: boolean;
   kind: 'internal' | 'review' | 'fanout' | 'worker';
 }
-/** Keep history intact; hide completed internal calls and references to deleted tabs. */
 export function sidebarSessionAgents(rows: SessionAgent[], tabIds: ReadonlySet<string>): SessionAgent[] {
-  return rows.filter(row => (!row.tabId || tabIds.has(row.tabId)) && (row.kind !== 'internal' || row.status !== 'done'));
+  return rows.filter(row => {
+    if (row.tabId && !tabIds.has(row.tabId)) return false;
+    if (row.kind !== 'internal') return true;
+    // Antigravity returns a launch receipt without a child lifecycle. Unknown
+    // rows have no follow-up status to display and remain in the conversation.
+    return row.status !== 'done' && !(row.provider === 'agy' && row.status === 'unknown');
+  });
 }
 /** Preserve internal call order and use the existing tab order for child sessions. */
 export function orderedSessionAgents(rows: SessionAgent[], model: WorkspaceModel): SessionAgent[] {
