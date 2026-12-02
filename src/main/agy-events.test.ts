@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { AgyEventMapper, agyUsage, normalizeAgyTool } from "./agy-events";
 import { agyPolicyArgs, buildAgyUserInputLine } from "./agy-adapter";
-import { reduceSessionAgents } from '@shared/session-agents';
+import { reduceSessionAgents, sidebarSessionAgents } from '@shared/session-agents';
 
 test('실제 invoke_subagent 스트림은 tool/ACTIVE 뒤 subagent/DONE으로 끝나며 작업 완료를 추정하지 않는다', () => {
   const mapper = new AgyEventMapper({startedAt:1,turnId:'live'});
@@ -10,11 +10,14 @@ test('실제 invoke_subagent 스트림은 tool/ACTIVE 뒤 subagent/DONE으로 �
   const end = mapper.mapEvent({event:'step_update',step_update:{step_index:2,state:'DONE',step_type:'subagent',tool_name:'invoke_subagent'}},2);
   assert.equal(end.events.filter(e=>e.type==='tool_result').length,1);
   let rows = reduceSessionAgents([],start.events[0],'agy');
+  const tabIds = new Set<string>();
+  assert.equal(sidebarSessionAgents(rows, tabIds).length, 1);
   for (const e of end.events) rows=reduceSessionAgents(rows,e,'agy');
   assert.equal(rows.length,1);
   assert.equal(rows[0].title,'Echo responder');
   assert.equal(rows[0].status,'unknown');
   assert.equal(rows[0].background,true);
+  assert.deepEqual(sidebarSessionAgents(rows, tabIds), []);
 });
 
 test("init 이벤트 → session 이벤트 변환", () => {

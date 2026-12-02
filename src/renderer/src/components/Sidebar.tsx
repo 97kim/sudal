@@ -1132,7 +1132,6 @@ function SessionRow({
       data-selected={selected ? "true" : undefined}
       data-open={tab.open ? "true" : "false"}
     >
-      {agentsControl}
       <StatusDot
         status={tab.open ? status : "idle"}
         attention={tab.open ? attention : null}
@@ -1172,6 +1171,7 @@ function SessionRow({
           data-unread={unread}
         />
       )}
+      {agentsControl}
       <ProviderLogo provider={tab.provider} size={13} className="opacity-80 group-hover:hidden" />
       <button
         onClick={(e) => {
