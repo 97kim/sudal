@@ -5,6 +5,7 @@ export const repo = {
     needFirstCommit: "첫 커밋을 만든 뒤 worktree를 만들 수 있습니다.",
     detachedHead: "원본 저장소가 브랜치에 연결되어 있지 않습니다(detached HEAD). 사용할 브랜치로 전환한 뒤 worktree를 만드세요.",
     insideRepo: "worktree 폴더({{dir}})가 이 저장소 안에 있습니다. 설정 > 일반 > 저장 위치에서 저장소 밖의 폴더를 고르세요.",
+    creatingSession: "격리 세션 만드는 중…",
     createFailed: "worktree를 만들지 못했습니다.",
     notFound: "worktree를 찾을 수 없습니다.",
     baseMissing: "원본 브랜치 {{base}}를 찾을 수 없습니다. 브랜치를 복구하거나 직접 병합하세요.",

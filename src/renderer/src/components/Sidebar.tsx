@@ -69,6 +69,7 @@ export function Sidebar({
   onExportTab,
   onSplitTab,
   onJumpAttention,
+  creatingWorktrees,
   onNewWorktreeIn,
   onReorderTabs,
   onReorderWorkspaces,
@@ -94,6 +95,7 @@ export function Sidebar({
   /** 채팅 화면을 좌우로 나눠 이 탭을 오른쪽 칸에 연다. */
   onSplitTab: (tabId: string) => void;
   onNewTabIn: (workspaceId: string) => void;
+  creatingWorktrees: ReadonlySet<string>;
   /** 격리 세션: 브랜치 + git worktree 를 만들어 그 경로에서 새 세션을 연다. */
   onNewWorktreeIn: (workspaceId: string) => void;
   onOpenTab: (tabId: string) => void;
@@ -969,7 +971,8 @@ export function Sidebar({
                 }}
               />
               <MenuItem
-                label={t("nav.sidebar.menu.isolatedSession")}
+                label={creatingWorktrees.has(menuWs.id) ? t("repo.worktree.creatingSession") : t("nav.sidebar.menu.isolatedSession")}
+                disabled={creatingWorktrees.has(menuWs.id)}
                 onPick={() => {
                   setMenu(null);
                   onNewWorktreeIn(menuWs.id);

@@ -7,6 +7,7 @@ export const repo: DeepPartial<typeof ko> = {
     needFirstCommit: "Make a first commit before creating a worktree.",
     detachedHead: "The original repository is not on a branch (detached HEAD). Switch to the branch you want to use, then create the worktree.",
     insideRepo: "The worktree folder ({{dir}}) is inside this repository. Choose a folder outside the repository in Settings > General > Storage location.",
+    creatingSession: "Creating an isolated session…",
     createFailed: "Couldn't create the worktree.",
     notFound: "Couldn't find the worktree.",
     baseMissing: "Couldn't find the base branch {{base}}. Restore the branch or merge manually.",
