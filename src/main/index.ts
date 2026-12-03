@@ -3373,29 +3373,34 @@ function registerIpc() {
     workspaces.reopenTab(tabId),
   );
   // ===== 격리 세션 (git worktree) =====
-  ipcMain.handle(
-    IPC.wtCreate,
-    async (_e, workspaceId: string, fromTabId: string | null) => {
-      await cliDefaultsReady;
-      const model = workspaces.state().model;
-      const ws = model.workspaces.find((w) => w.id === workspaceId);
-      if (!ws) return { ok: false, error: mt("main.error.noWorkspace") };
-      const from = fromTabId ? model.tabs.find((t) => t.id === fromTabId) : null;
-      const repo = (from ? workspaces.resolveConfig(from.id)?.cwd : null) ?? ws.path ?? null;
-      if (!repo)
-        return { ok: false, error: mt("main.error.repoPathMissing") };
-      const env = await cliDiscovery().buildEnv();
-      const r = await worktreeCreate(repo, env, {
-        rootDir: worktreeRootDir(),
-        // 제목이 아직 없는 새 탭에서 만들면 "새 세션" 대신 워크스페이스 이름을 쓴다.
-        slug: worktreeSlug(from?.title ? tabTitleOf(from.id) : ws.name),
-      });
-      if (!r.ok) return r;
-      const tabId = workspaces.createTab(workspaceId, { cwd: r.worktree.path, worktree: r.worktree });
-      if (!tabId) return { ok: false, error: mt("main.error.tabMakeFailed") };
-      return { ok: true, tabId };
-    },
-  );
+  const createWorktreeTab = async (workspaceId: string, fromTabId: string | null) => {
+    await cliDefaultsReady;
+    const model = workspaces.state().model;
+    const ws = model.workspaces.find((w) => w.id === workspaceId);
+    if (!ws) return { ok: false, error: mt("main.error.noWorkspace") };
+    const from = fromTabId ? model.tabs.find((t) => t.id === fromTabId) : null;
+    const repo = (from ? workspaces.resolveConfig(from.id)?.cwd : null) ?? ws.path ?? null;
+    if (!repo)
+      return { ok: false, error: mt("main.error.repoPathMissing") };
+    const env = await cliDiscovery().buildEnv();
+    const r = await worktreeCreate(repo, env, {
+      rootDir: worktreeRootDir(),
+      // 제목이 아직 없는 새 탭에서 만들면 "새 세션" 대신 워크스페이스 이름을 쓴다.
+      slug: worktreeSlug(from?.title ? tabTitleOf(from.id) : ws.name),
+    });
+    if (!r.ok) return r;
+    const tabId = workspaces.createTab(workspaceId, { cwd: r.worktree.path, worktree: r.worktree });
+    if (!tabId) return { ok: false, error: mt("main.error.tabMakeFailed") };
+    return { ok: true, tabId };
+  };
+  const creatingWorktreeTabs = new Map<string, ReturnType<typeof createWorktreeTab>>();
+  ipcMain.handle(IPC.wtCreate, (_e, workspaceId: string, fromTabId: string | null) => {
+    const pending = creatingWorktreeTabs.get(workspaceId);
+    if (pending) return pending;
+    const request = createWorktreeTab(workspaceId, fromTabId).finally(() => creatingWorktreeTabs.delete(workspaceId));
+    creatingWorktreeTabs.set(workspaceId, request);
+    return request;
+  });
   ipcMain.handle(IPC.wtStatus, async (_e, tabId: string) => {
     const wt = workspaces.tab(tabId)?.worktree;
     return wt ? worktreeStatus(await cliDiscovery().buildEnv(), wt) : null;

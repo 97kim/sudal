@@ -100,6 +100,7 @@ export function ChatView({
   onOpenMcp,
   onOpenSettings,
   onIsolate,
+  creatingWorktree,
   focused = true,
   composerPredictions = false,
   onUnsplit,
@@ -118,6 +119,7 @@ export function ChatView({
   workspace: Workspace;
   /** 같은 디렉토리에서 다른 세션이 작업 중일 때 "격리 세션으로": 워크스페이스 저장소에 worktree 를 만들어 새 세션을 연다. */
   onIsolate: () => void;
+  creatingWorktree: boolean;
   /** 탭 스트립은 헤더(타이틀바 줄) 아래에 붙으므로 여기서 그린다. */
   ws: WorkspaceStateDto;
   onActivateTab: (tabId: string) => void;
@@ -1091,8 +1093,8 @@ export function ChatView({
                 <button onClick={() => onActivateTab(concurrent[0].id)} className="shrink-0 rounded border border-warn/40 px-2 py-0.5 hover:bg-warn/10" data-concurrent-view>
                   {t("chat.concurrent.view")}
                 </button>
-                <button onClick={onIsolate} className="shrink-0 rounded border border-warn/40 px-2 py-0.5 hover:bg-warn/10" title={t("chat.concurrent.isolateHint")} data-concurrent-isolate>
-                  {t("chat.concurrent.isolate")}
+                <button onClick={onIsolate} disabled={creatingWorktree} className="shrink-0 rounded border border-warn/40 px-2 py-0.5 enabled:hover:bg-warn/10 disabled:opacity-60" title={t("chat.concurrent.isolateHint")} data-concurrent-isolate>
+                  {creatingWorktree ? t("repo.worktree.creatingSession") : t("chat.concurrent.isolate")}
                 </button>
                 <button onClick={() => setConcurrentDismissed(concurrentKey)} className="shrink-0 rounded p-0.5 hover:bg-warn/10" title={t("common.close")} data-concurrent-dismiss>
                   <Icon name="x" size={12} />

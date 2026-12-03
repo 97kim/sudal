@@ -220,14 +220,31 @@ export function App({ initialComposerPredictions = false }: { initialComposerPre
     pruneTerminalState(live);
   }, [model.tabs]);
 
+  const pendingWorktreeRequests = useRef(new Set<string>());
+  const [creatingWorktrees, setCreatingWorktrees] = useState<ReadonlySet<string>>(() => new Set());
   const newWorktreeIn = useCallback(
     async (wsId: string) => {
-      const active = sourceActiveTab;
-      const r = await window.sudal.worktree.create(wsId, active?.workspaceId === wsId ? active.id : null);
-      if (r.ok) { await api.activateTab(r.tabId); setView("chat"); }
-      else setNotice({ text: r.error, error: true });
+      const pending = pendingWorktreeRequests.current;
+      if (pending.has(wsId)) return;
+      pending.add(wsId);
+      setCreatingWorktrees(new Set(pending));
+      try {
+        const fromTabId = sourceActiveTab?.workspaceId === wsId ? sourceActiveTab.id : null;
+        const result = await window.sudal.worktree.create(wsId, fromTabId);
+        if (result.ok) {
+          await api.activateTab(result.tabId);
+          setView("chat");
+        } else {
+          setNotice({ text: result.error, error: true });
+        }
+      } catch (error) {
+        setNotice({ text: error instanceof Error ? error.message : t("repo.worktree.createFailed"), error: true });
+      } finally {
+        pending.delete(wsId);
+        setCreatingWorktrees(new Set(pending));
+      }
     },
-    [sourceActiveTab, api],
+    [sourceActiveTab, api, t],
   );
 
   // 응답 필요(권한 대기·미확인 완료) 세션으로 점프. 열린 탭 순서로 순환.
@@ -406,6 +423,7 @@ export function App({ initialComposerPredictions = false }: { initialComposerPre
         onSwitchWorkspace={() => setSwitcher(true)}
         onSearch={() => setSearch(true)}
         onJumpAttention={() => jumpAttention(1)}
+        creatingWorktrees={creatingWorktrees}
         onNewWorktreeIn={(wsId) => void newWorktreeIn(wsId)}
         onExportTab={(id) => void window.sudal.chat.exportMarkdown(id)}
         onSplitTab={openSplitTab}
@@ -477,6 +495,7 @@ export function App({ initialComposerPredictions = false }: { initialComposerPre
                               setSettingsSection(section ?? "cli");
                               setView("settings");
                             }}
+                            creatingWorktree={creatingWorktrees.has(w.id)}
                             onIsolate={() => void newWorktreeIn(w.id)}
                           />}
                           </PaneSplitContext.Provider>
@@ -527,14 +546,22 @@ export function App({ initialComposerPredictions = false }: { initialComposerPre
         {view === "usage" && <UsageView />}
       </main>
 
-      {notice && (
-        <div
-          className={`pointer-events-none absolute bottom-4 left-1/2 z-50 -translate-x-1/2 rounded-md border px-3 py-2 text-[12px] shadow-lg ${
-            notice.error ? "border-err/40 bg-err-bg text-err" : "border-line bg-panel text-fg"
-          }`}
-          data-notice
-        >
-          {notice.text}
+      {(creatingWorktrees.size > 0 || notice) && (
+        <div className="pointer-events-none absolute bottom-4 left-1/2 z-50 flex -translate-x-1/2 flex-col items-center gap-2">
+          {creatingWorktrees.size > 0 && (
+            <div role="status" className="flex items-center gap-2 rounded-md border border-line bg-panel px-3 py-2 text-[12px] text-fg shadow-lg">
+              <Icon name="refresh" size={12} className="shrink-0 motion-safe:animate-spin" />
+              {t("repo.worktree.creatingSession")}
+            </div>
+          )}
+          {notice && (
+            <div
+              className={`rounded-md border px-3 py-2 text-[12px] shadow-lg ${notice.error ? "border-err/40 bg-err-bg text-err" : "border-line bg-panel text-fg"}`}
+              data-notice
+            >
+              {notice.text}
+            </div>
+          )}
         </div>
       )}
       {search && (
