@@ -7,6 +7,7 @@ import {
   addUsage,
   ZERO_USAGE,
   type ChatEvent,
+  type UserMessageEvent,
   type PermissionRequestEvent,
   type SessionStatus,
   type TokenUsage,
@@ -24,7 +25,7 @@ export interface UserBlock {
   kind: "user";
   id: string;
   text: string;
-  images?: { dataUrl: string }[];
+  images?: UserMessageEvent["images"];
   ts: number;
 }
 

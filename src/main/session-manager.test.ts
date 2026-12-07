@@ -14,6 +14,37 @@ import { ZERO_USAGE, type ChatEvent } from "@shared/chat-events";
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+test("a restored Codex image stays queued if the tab now uses Claude", async () => {
+  const events: ChatEvent[] = [];
+  const userEvent = { type: "user_message" as const, id: "user", ts: 1, text: "compare" };
+  const images = [{
+    name: "large.png", mime: "image/png" as const, filePath: join(tmpdir(), "large.png"),
+    base64: Buffer.alloc(7 * 1024 * 1024).toString("base64"),
+  }];
+  const sessions = new SessionManager({
+    emit() {},
+    claudeRuntime: async () => { throw Error("unused"); },
+    codexRuntime: async () => { throw Error("unused"); },
+    resolveConfig: () => ({ provider: "claude", cwd: tmpdir(), policy: "ask" }),
+    store: {
+      appendEvent(_id, event) { events.push(event); },
+      readEvents() { return events; },
+      resetThread() {},
+      loadPromptQueue: () => [{ id: "queued", text: userEvent.text, userEvent, images }],
+    },
+  });
+  try {
+    const sent = await sessions.send("tab", userEvent.text, images, userEvent);
+    assert.equal(sent.ok, false);
+    assert.match(sent.ok ? "" : sent.error, /6MB/);
+    assert.equal(sessions.queueSendNext("tab").pendingPrompts.length, 1);
+    assert.equal(events.some(event => event.type === "user_message"), false);
+    assert.ok(events.some(event => event.type === "error" && event.msg?.key === "session.msg.queueSendFailed"));
+  } finally {
+    sessions.shutdown();
+  }
+});
+
 test("completion notification receives a bounded live preview without reopening history", () => {
   let reads = 0;
   const previews: Array<string | undefined> = [];
@@ -321,7 +352,12 @@ test("프롬프트 큐 영속화: 세션 생성 시 복원, 편집·제거는 �
   const root = mkdtempSync(join(tmpdir(), "wb-sessq-"));
   const saved = new Map<string, unknown[]>();
   const ev = { type: "user_message" as const, ts: 1, text: "다음 지시" };
-  saved.set("tab1", [{ id: "q1", text: "다음 지시", images: [], userEvent: ev }, { id: "q2", text: "그 다음", images: [], userEvent: ev }]);
+  const image = (name: string) => ({ name, mime: "image/png", base64: "AQID", filePath: join(root, name) });
+  const discarded: string[] = [];
+  saved.set("tab1", [
+    { id: "q1", text: "다음 지시", images: [image("one.png")], userEvent: ev },
+    { id: "q2", text: "그 다음", images: [image("two.png")], userEvent: ev },
+  ]);
   const mk = () =>
     new SessionManager({
       emit: () => {},
@@ -332,8 +368,9 @@ test("프롬프트 큐 영속화: 세션 생성 시 복원, 편집·제거는 �
         appendEvent() {},
         readEvents: () => [],
         resetThread() {},
-        savePromptQueue: (tabId, items) => saved.set(tabId, items.map((i) => ({ ...i }))),
+        savePromptQueue: (tabId, items) => { saved.set(tabId, items.map((i) => ({ ...i }))); return true; },
         loadPromptQueue: (tabId) => (saved.get(tabId) ?? []) as never,
+        discardPromptImages: (_tabId, images) => { discarded.push(...images.map(image => image.name)); },
       },
     });
   const m = mk();
@@ -346,6 +383,7 @@ test("프롬프트 큐 영속화: 세션 생성 시 복원, 편집·제거는 �
   assert.equal((saved.get("tab1") as { text: string }[])[1].text, "고친 지시");
   m.queueRemove("tab1", "q1");
   assert.deepEqual((saved.get("tab1") as { id: string }[]).map((p) => p.id), ["q2"]);
+  assert.deepEqual(discarded, ["one.png"]);
   // 탭 닫기(release)·앱 종료(shutdown)는 큐를 남긴다
   m.release("tab1");
   assert.equal(saved.get("tab1")!.length, 1);
@@ -353,12 +391,14 @@ test("프롬프트 큐 영속화: 세션 생성 시 복원, 편집·제거는 �
   assert.deepEqual(m2.snapshot("tab1").pendingPrompts.map((p) => p.id), ["q2"]);
   m2.shutdown();
   assert.equal(saved.get("tab1")!.length, 1);
+  assert.deepEqual(discarded, ["one.png"]);
   // 사용자의 중단은 버린다
   const m3 = mk();
   assert.equal(m3.snapshot("tab1").pendingPrompts.length, 1);
   m3.abort("tab1");
   assert.equal(saved.get("tab1")!.length, 0);
   assert.equal(m3.snapshot("tab1").pendingPrompts.length, 0);
+  assert.deepEqual(discarded, ["one.png", "two.png"]);
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -413,7 +453,7 @@ test("프롬프트 큐: 실행 중 탭 닫기(release)는 큐를 보내지 않�
         },
         readEvents: () => [],
         resetThread() {},
-        savePromptQueue: (tabId, items) => saved.set(tabId, items.map((i) => ({ ...i }))),
+        savePromptQueue: (tabId, items) => { saved.set(tabId, items.map((i) => ({ ...i }))); return true; },
         loadPromptQueue: (tabId) => (saved.get(tabId) ?? []) as never,
       },
     });
@@ -876,6 +916,57 @@ test("지금 반영: 응답을 기다리는 동안 그 항목은 고치거나 �
   assert.equal(s.promptQueue.length, 0);
   const last = manager.events("t1").filter((e) => e.type === "user_message").at(-1);
   assert.equal(last?.type === "user_message" ? last.text : null, "A");
+});
+
+test("a late steer cannot restore cleared or released history, and a cancelled attachment is cleaned after rejection", async () => {
+  for (const action of ["clear", "release", "abort-and-release"] as const) {
+    let complete!: () => void;
+    let reject!: (error: Error) => void;
+    const events: ChatEvent[] = [];
+    const discarded: string[] = [];
+    let persisted = 0;
+    let sessions = 0;
+    const manager = new SessionManager({
+      emit: () => {},
+      claudeRuntime: () => Promise.reject(new Error("unused")),
+      codexRuntime: () => Promise.reject(new Error("unused")),
+      resolveConfig: () => { sessions++; return { provider: "codex", cwd: null, policy: "ask", sessionId: null }; },
+      steerCodex: () => new Promise<void>((resolve, fail) => { complete = resolve; reject = fail; }),
+      store: {
+        appendEvent: (_id, e) => { events.push(e); },
+        readEvents: () => [],
+        resetThread: () => { events.length = 0; },
+        savePromptQueue: () => { persisted++; return true; },
+        discardPromptImages: (_id, images) => { discarded.push(...images.map(image => image.filePath)); },
+      },
+    });
+    const s = manager.ensure("tab");
+    s.status = "running";
+    const filePath = "/attachments/tab/1-0.png";
+    s.promptQueue.push({
+      id: "q",
+      text: "late",
+      images: [{ name: "image.png", filePath, mime: "image/png", base64: "AQID" }],
+      userEvent: { type: "user_message", id: "u", text: "late", ts: 1, images: [{ attachment: "tab/1-0.png" }] },
+    });
+    const pending = manager.queueSteer("tab", "q");
+    if (action === "clear") manager.clear("tab");
+    else {
+      if (action === "abort-and-release") manager.abort("tab");
+      manager.release("tab");
+    }
+    const writesBefore = persisted;
+    if (action === "abort-and-release") {
+      assert.deepEqual(discarded, []);
+      reject(new Error("late rejection"));
+    } else complete();
+    assert.equal((await pending).ok, false, action);
+    assert.equal(sessions, 1, action);
+    assert.equal(persisted, writesBefore, action);
+    assert.ok(events.every(e => e.type !== "user_message"), action);
+    if (action === "abort-and-release") assert.deepEqual(discarded, [filePath]);
+    if (action === "release") assert.deepEqual(discarded, []);
+  }
 });
 
 test("claudeProjectDirName: Claude Code 규칙 — 영숫자 외는 모두 -, 200자 넘으면 해시를 붙인다", () => {

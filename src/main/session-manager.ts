@@ -18,7 +18,7 @@ import { buildHandoff, estimateTokens, type Handoff } from "@shared/handoff";
 import type { Provider, ProviderRateLimitDto } from "@shared/ipc";
 import type { SlashCommandDto } from "@shared/slash-commands";
 import type { LiveBackgroundTask, TaskFinishedNote } from "@shared/bg-tasks";
-import type { StoredChatImage } from "./chat-attachments";
+import { storedImageError, type StoredChatImage } from "./chat-attachments";
 import type { BackgroundTasksSource } from "./claude-adapter";
 import { applyClaudePolicy, closeAllClaudeSessions, closeClaudeSession, interruptClaudeSession, runClaudeTurn, warmClaudeSession, type ClaudeRuntime } from "./claude-adapter";
 import { applyCodexGoalSettings, applyCodexPolicy, closeAllCodexSessions, closeCodexSession, hasAmbientCodexTurn, interruptCodexSession, runCodexTurn, runCodexControl, steerCodexTurn, warmCodexSession, type CodexRuntime } from "./codex-adapter";
@@ -166,7 +166,7 @@ interface Session {
   /** 프롬프트 큐 (턴 진행 중 써 둔 다음 지시들). */
   promptQueue: PendingPrompt[];
   /** "지금 반영" 으로 보내는 중인 대기 항목 id. 응답이 올 때까지 그 항목은 고치거나 지울 수 없다(보낸 것과 기록이 어긋나지 않게). */
-  steeringId?: string | null;
+  steering?: { id: string; discardOnFinish: boolean };
   /** 한도 도달로 실패한 턴의 재시도 예약. */
   limitWait: (LimitWaitDto & { turn: QueuedTurn; timer: ReturnType<typeof setTimeout> | null }) | null;
   /** 재시도 중인 턴의 누적 시도 횟수(재시도 시작 시 limitWait 에서 옮겨 둔다). */
@@ -202,8 +202,9 @@ export interface SessionStore {
   currentHistoryCheckpoint?(tabId: string): HistoryCheckpoint | null;
   resetThread(tabId: string): void;
   /** 프롬프트 큐 영속화(선택). 없으면 큐는 메모리에만 산다. */
-  savePromptQueue?(tabId: string, items: PendingPrompt[]): void;
+  savePromptQueue?(tabId: string, items: PendingPrompt[]): boolean;
   loadPromptQueue?(tabId: string): PendingPrompt[];
+  discardPromptImages?(tabId: string, images: StoredChatImage[]): void;
   /** 인계서 영속화(선택). 없으면 앱을 껐다 켤 때 맥락이 사라진다. */
   saveHandoffPrefix?(tabId: string, prefix: string | null): void;
   loadHandoffPrefix?(tabId: string): string | null;
@@ -430,7 +431,11 @@ export class SessionManager {
   }
 
   snapshot(tabId: string): SessionSnapshot {
-    const s = this.ensure(tabId);
+    return this.sessionSnapshot(this.ensure(tabId));
+  }
+
+  private sessionSnapshot(s: Session): SessionSnapshot {
+    const { tabId } = s;
     return {
       tabId,
       provider: s.provider,
@@ -534,11 +539,11 @@ export class SessionManager {
 
   queueRemove(tabId: string, id: string): SessionSnapshot {
     const s = this.ensure(tabId);
-    if (s.steeringId === id) return this.snapshot(tabId);
-    const n = s.promptQueue.length;
-    s.promptQueue = s.promptQueue.filter((p) => p.id !== id);
-    if (s.promptQueue.length !== n) {
-      this.persistQueue(s);
+    if (s.steering?.id === id) return this.snapshot(tabId);
+    const index = s.promptQueue.findIndex(p => p.id === id);
+    if (index !== -1) {
+      const [removed] = s.promptQueue.splice(index, 1);
+      this.persistQueue(s, removed.images);
       this.deps.onSnapshot?.(tabId, this.snapshot(tabId));
     }
     return this.snapshot(tabId);
@@ -546,7 +551,7 @@ export class SessionManager {
 
   queueUpdate(tabId: string, id: string, text: string): SessionSnapshot {
     const s = this.ensure(tabId);
-    if (s.steeringId === id) return this.snapshot(tabId);
+    if (s.steering?.id === id) return this.snapshot(tabId);
     const p = s.promptQueue.find((x) => x.id === id);
     if (p) {
       p.text = text;
@@ -610,25 +615,35 @@ export class SessionManager {
   async queueSteer(tabId: string, id: string): Promise<{ ok: true; snapshot: SessionSnapshot } | { ok: false; error: string; snapshot: SessionSnapshot }> {
     const s = this.ensure(tabId);
     const p = s.promptQueue.find((x) => x.id === id);
-    const fail = (error: string) => ({ ok: false as const, error, snapshot: this.snapshot(tabId) });
+    const fail = (error: string) => ({ ok: false as const, error, snapshot: this.sessionSnapshot(this.sessions.get(tabId) ?? s) });
     if (!p) return fail(mt("session.error.queueMissing"));
     if (s.provider !== "codex" || s.controller !== "app" || (s.status !== "running" && s.status !== "waiting_permission"))
       return fail(mt("session.error.steerCodexOnly"));
-    if (s.steeringId) return fail(mt("session.error.steerBusy"));
+    if (s.steering) return fail(mt("session.error.steerBusy"));
+    const imageError = storedImageError(p.images, s.provider);
+    if (imageError) return fail(imageError);
     // 보낸 그대로를 기록한다 — 응답을 기다리는 사이 항목이 바뀌어도(수정·삭제는 막지만) 보낸 것과 어긋나지 않게
     const sent = { text: p.text, images: p.images, userEvent: p.userEvent };
-    s.steeringId = id;
+    const generation = s.historyGeneration;
+    const steering = { id, discardOnFinish: false };
+    s.steering = steering;
     try {
       await (this.deps.steerCodex ?? steerCodexTurn)(tabId, sent.text, sent.images);
     } catch (e) {
+      if (steering.discardOnFinish) this.deps.store?.discardPromptImages?.(tabId, sent.images);
       return fail(describeError(e));
     } finally {
-      s.steeringId = null;
+      if (s.steering === steering) s.steering = undefined;
+    }
+    if (this.sessions.get(tabId) !== s || s.historyGeneration !== generation) {
+      if (steering.discardOnFinish) this.deps.store?.discardPromptImages?.(tabId, sent.images);
+      return fail(mt("session.error.queueMissing"));
     }
     s.promptQueue = s.promptQueue.filter((x) => x.id !== id);
     this.persistQueue(s);
     this.record(s, { ...sent.userEvent, ts: Date.now() });
     this.deps.onSnapshot?.(tabId, this.snapshot(tabId));
+    this.drainPending(s);
     return { ok: true, snapshot: this.snapshot(tabId) };
   }
 
@@ -646,8 +661,14 @@ export class SessionManager {
     this.deps.store?.saveHandoffPrefix?.(s.tabId, prefix);
   }
 
-  private persistQueue(s: Session) {
-    this.deps.store?.savePromptQueue?.(s.tabId, s.promptQueue);
+  private persistQueue(s: Session, discarded: StoredChatImage[] = []) {
+    const store = this.deps.store;
+    const saved = store?.savePromptQueue?.(s.tabId, s.promptQueue) ?? false;
+    if (saved && discarded.length) {
+      const remaining = new Set(s.promptQueue.flatMap(p => p.images.map(image => image.filePath)));
+      store?.discardPromptImages?.(s.tabId, discarded.filter(image => !remaining.has(image.filePath)));
+    }
+    return saved;
   }
 
   /** 턴이 정상 종료됐을 때: 큐 맨 앞을 보낸다. 오류로 끝났으면 멈춰 두고 사용자에게 맡긴다(allowError 는 "지금 보내기" 전용). */
@@ -655,19 +676,37 @@ export class SessionManager {
     // release() 로 내려간 세션 객체(탭 닫기·삭제)는 더 이상 이 매니저의 것이 아니다 — 큐를 소비하지 않고 디스크에 남긴다.
     if (this.sessions.get(s.tabId) !== s) return;
     const restable = s.status === "idle" || (opts.allowError && s.status === "error");
-    if (this.shuttingDown || s.controlBusy || s.controller !== "app" || s.limitWait || !restable || s.promptQueue.length === 0 || this.isBusy(s.tabId)) return;
-    const next = s.promptQueue.shift()!;
-    this.persistQueue(s);
+    if (this.shuttingDown || s.controlBusy || s.steering || s.controller !== "app" || s.limitWait || !restable || s.promptQueue.length === 0 || this.isBusy(s.tabId)) return;
+    const next = s.promptQueue[0];
+    const imageError = storedImageError(next.images, s.provider);
+    if (imageError) {
+      this.record(s, {
+        type: "error",
+        ts: Date.now(),
+        fatal: false,
+        ...appMsg("session.msg.queueSendFailed", { detail: imageError, text: next.text.slice(0, 200) }),
+      });
+      return;
+    }
+    s.promptQueue.shift();
+    const removed = this.persistQueue(s);
+    const generation = s.historyGeneration;
     this.deps.onSnapshot?.(s.tabId, this.snapshot(s.tabId));
     void this.send(s.tabId, next.text, next.images, { ...next.userEvent, ts: Date.now() }).then((r) => {
       // 보낼 수 없었으면(작업 경로 없음 등) 조용히 버리지 않고 남긴다.
-      if (!r.ok)
+      if (!r.ok) {
+        if (this.sessions.get(s.tabId) !== s || s.historyGeneration !== generation) {
+          if (removed) this.deps.store?.discardPromptImages?.(s.tabId, next.images);
+          return;
+        }
+        this.persistQueue(s, next.images);
         this.record(s, {
           type: "error",
           ts: Date.now(),
           fatal: false,
           ...appMsg("session.msg.queueSendFailed", { detail: r.error, text: next.text.slice(0, 200) }),
         });
+      }
     });
   }
 
@@ -1539,7 +1578,8 @@ export class SessionManager {
     userEvent: ChatEvent,
   ): Promise<{ ok: true; queued: boolean; pending?: boolean } | { ok: false; error: string }> {
     const s = this.ensure(tabId);
-    if (s.provider === "agy" && images.length > 0) return { ok: false, error: mt("session.error.agyImagesUnsupported") };
+    const imageError = storedImageError(images, s.provider);
+    if (imageError) return { ok: false, error: imageError };
     if (s.controlBusy) return { ok: false, error: mt("session.msg.codexControl.busy") };
     if (s.controller === "terminal")
       return {
@@ -1631,6 +1671,8 @@ export class SessionManager {
 
     void (async () => {
       try {
+        const imageError = storedImageError(turn.images, s.provider);
+        if (imageError) throw new Error(imageError);
         if (s.provider === "agy") {
           if (!this.deps.agyRuntime) throw new Error("agyRuntime is not configured");
           const runtime = await this.deps.agyRuntime(s.tabId);
@@ -1828,8 +1870,10 @@ export class SessionManager {
       did = true;
     }
     if (s.promptQueue.length > 0 && !opts.keepQueue) {
+      const steering = s.steering;
+      const discarded = s.promptQueue.filter(p => p.id !== steering?.id).flatMap(p => p.images);
       s.promptQueue = [];
-      this.persistQueue(s);
+      if (this.persistQueue(s, discarded) && steering) steering.discardOnFinish = true;
       did = true;
     }
     if (did) this.deps.onSnapshot?.(tabId, this.snapshot(tabId));
@@ -2031,6 +2075,7 @@ export class SessionManager {
     this.deps.onResetSession?.(tabId);
     s.completionPreview.reset();
     s.historyGeneration++;
+    s.steering = undefined;
     this.historyReads.delete(tabId);
     this.externalCliExited(tabId);
     if (s.controller === "terminal") this.detachTerminal(tabId);

@@ -20,12 +20,14 @@ import {
   Notification,
   nativeImage,
   powerMonitor,
+  protocol,
   session,
   shell,
   webContents,
   type MenuItemConstructorOptions,
 } from "electron";
 import { isPermissionPolicy, type PermissionAnswer, type PermissionPolicy } from "@shared/chat-events";
+import { CHAT_ATTACHMENT_SCHEME } from "@shared/chat-image-source";
 import { CODEX_CONTROL_COMMANDS, type CodexControlCommand } from "@shared/codex-controls";
 import { isCodexSlashCommand } from "@shared/app-commands";
 import { isThemeMode } from "@shared/theme";
@@ -43,7 +45,9 @@ import {
 } from "@shared/usage";
 import { tabCwd, tabTitle, tabsUsingPath, type WorktreeMeta } from "@shared/workspace-model";
 import {
+  chatAttachmentResponse,
   discardChatImageFiles,
+  forkChatAttachments,
   prepareChatImages,
   saveChatImages,
   toHistoryImages,
@@ -895,7 +899,7 @@ function hardenWebviews() {
       prefs.nodeIntegration = false;
       prefs.contextIsolation = true;
       prefs.sandbox = true;
-      if (!/^https?:\/\//i.test(params.src ?? "")) event.preventDefault();
+      if (params.partition !== BROWSER_PARTITION || !/^https?:\/\//i.test(params.src ?? "")) event.preventDefault();
     });
     if (contents.getType() === "webview") {
       attachWebviewHandlers(contents);
@@ -2111,7 +2115,15 @@ async function forkTab(tabId: string, pointId: string): Promise<{ ok: true; tabI
   const tab = workspaces.state().model.tabs.find((t) => t.id === tabId);
   if (!tab) return { ok: false, error: mt("main.error.tabNotFound") };
   let sessionId: string;
+  let forkAttachments: Awaited<ReturnType<typeof forkChatAttachments>> | undefined;
+  const newTabId = randomUUID();
   try {
+    // Preserve the selected prefix before awaiting the provider fork.
+    forkAttachments = await forkChatAttachments(attachmentsDir(), tabId, newTabId, src.prefix);
+    if (workspaces.tab(tabId)?.sessionId !== src.point.sessionId) {
+      forkAttachments.discard();
+      return { ok: false, error: mt("session.error.forkNotCurrent") };
+    }
     sessionId =
       src.provider === "claude"
         ? await forkClaudeSession(await claudeRuntime(), src.point.sessionId, src.cwd, src.point.pointId)
@@ -2124,11 +2136,14 @@ async function forkTab(tabId: string, pointId: string): Promise<{ ok: true; tabI
             log: (l) => console.log(l),
           });
   } catch (e) {
+    forkAttachments?.discard();
     return { ok: false, error: mt("main.error.forkFailed", { detail: e instanceof Error ? e.message : String(e) }) };
   }
-  const newTabId = workspaces.createTab(tab.workspaceId, { cwd: src.cwd, title: mt("main.tab.forkTitle", { title: tabTitleOf(tabId) }) });
-  if (!newTabId) return { ok: false, error: mt("main.error.tabCreateFailed") };
-  sessions.adoptFork(newTabId, { provider: src.provider, cwd: src.cwd, model: src.model, effort: src.effort, policy: src.policy, sessionId }, src.prefix);
+  if (!workspaces.createTab(tab.workspaceId, { id: newTabId, cwd: src.cwd, title: mt("main.tab.forkTitle", { title: tabTitleOf(tabId) }) })) {
+    forkAttachments.discard();
+    return { ok: false, error: mt("main.error.tabCreateFailed") };
+  }
+  sessions.adoptFork(newTabId, { provider: src.provider, cwd: src.cwd, model: src.model, effort: src.effort, policy: src.policy, sessionId }, forkAttachments.prefix);
   workspaces.activateTab(newTabId);
   return { ok: true, tabId: newTabId };
 }
@@ -2226,7 +2241,10 @@ async function handleChatSend(
   tabId: string,
   payload: ChatSendDto,
 ): Promise<ChatSendResult> {
-  const prepared = prepareChatImages(payload?.images);
+  const provider = sessions.snapshot(tabId).provider;
+  if (provider === "agy" && Array.isArray(payload?.images) && payload.images.length > 0)
+    return { ok: false, error: mt("session.error.agyImagesUnsupported") };
+  const prepared = prepareChatImages(payload?.images, provider);
   if (!prepared.ok) return { ok: false, error: prepared.error };
   return sendChatMessage(tabId, payload?.text ?? "", prepared.prepared);
 }
@@ -2257,7 +2275,7 @@ async function sendChatMessage(tabId: string, input: string, images: PreparedCha
     ts,
     id: `u-${ts}-${Math.random().toString(36).slice(2, 8)}`,
     text,
-    images: saved.stored.length > 0 ? toHistoryImages(saved.stored) : undefined,
+    images: saved.stored.length > 0 ? toHistoryImages(tabId, saved.stored) : undefined,
   });
   if (!result.ok) discardChatImageFiles(saved.stored.map(({ filePath }) => filePath));
   return result;
@@ -3805,6 +3823,7 @@ function createWindow(): BrowserWindow {
 }
 
 hardenWebviews();
+protocol.registerSchemesAsPrivileged([{ scheme: CHAT_ATTACHMENT_SCHEME, privileges: { standard: true, secure: true, stream: true } }]);
 // e2e 전용: 빌드마다 서명이 바뀌어 키체인이 허용을 다시 묻고 그 창에 막히므로, 쿠키 암호화에 실제 키체인 대신
 // 고정 키를 쓴다. 고정 키는 보호가 아니라서 평소 실행에서는 켜지지 않게 이 변수로만 연다.
 if (process.platform === "darwin" && process.env.SUDAL_E2E_MOCK_KEYCHAIN === "1") app.commandLine.appendSwitch("use-mock-keychain");
@@ -3834,6 +3853,7 @@ function configureWindowsAppIdentity() {
 }
 
 app.whenReady().then(async () => {
+  session.defaultSession.protocol.handle(CHAT_ATTACHMENT_SCHEME, request => chatAttachmentResponse(attachmentsDir(), request));
   diagnostics = startPerformanceDiagnostics(logger.dir, () => app.getAppMetrics());
   powerMonitor.on("suspend", () => diagnostics?.setSuspended(true));
   powerMonitor.on("resume", () => diagnostics?.setSuspended(false));

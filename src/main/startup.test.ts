@@ -5,6 +5,7 @@ import { EventEmitter } from "node:events";
 import { createContext, runInContext } from "node:vm";
 import ts from "typescript";
 import type { Provider } from "@shared/ipc";
+import { CHAT_ATTACHMENT_SCHEME } from "@shared/chat-image-source";
 
 // Electron 전체를 실행하지 않고 실제 시작 코드와 IPC 진입점을 가져와 순서를 검증한다.
 const source = ts.createSourceFile("index.ts", readFileSync(new URL("./index.ts", import.meta.url), "utf8"), ts.ScriptTarget.Latest, true);
@@ -75,7 +76,9 @@ function harness() {
     bootstrap() {}, registerIpc: () => { ipcReady = true; },
     buildMenu() {}, watchBrowserNetwork() {}, lockBrowserPermissions() {}, watchBrowserDownloads() {}, watchBrowserConsole() {},
     appSettings: () => ({ keepBrowserLogin: true }),
-    session: { fromPartition() {} }, BROWSER_PARTITION: "test",
+    session: { defaultSession: { protocol: { handle(scheme: string) { assert.equal(scheme, CHAT_ATTACHMENT_SCHEME); } } }, fromPartition() {} },
+    CHAT_ATTACHMENT_SCHEME,
+    BROWSER_PARTITION: "test",
     restoreSessionCookies: () => cookies.promise, encryptPlaintextCookies: async () => 0, join: (...p: string[]) => p.join("/"),
     startBackgroundJobWatcher() {}, startSchedules() {}, startControlServer() {}, syncMobile: async () => {}, registerNotificationActivation() {},
     cliStatus: async () => ({ installed: false }),

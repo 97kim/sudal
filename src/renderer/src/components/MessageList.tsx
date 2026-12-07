@@ -2,6 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useLayoutEffect, use
 import { useTranslation } from "react-i18next";
 import { clearReveal, onReveal, pendingReveal } from "../reveal";
 import type { ForkPoint, SessionStatus } from "@shared/chat-events";
+import { chatHistoryImageSrc } from "@shared/chat-image-source";
 import { intlLocale, type Locale } from "@shared/i18n/locale";
 import { msgText } from "@shared/i18n/msg";
 import type { Provider } from "@shared/ipc";
@@ -709,24 +710,26 @@ function LoadingConversation() {
 function BlockView({ block }: { block: Block }) {
   const { t, i18n } = useTranslation();
   switch (block.kind) {
-    case "user":
+    case "user": {
+      const images = block.images?.map(chatHistoryImageSrc).filter(Boolean);
       return (
         <div
           className="whitespace-pre-wrap break-words text-[13.5px] leading-relaxed"
           style={{ userSelect: "text" }}
         >
-          {block.images && block.images.length > 0 && (
+          {images && images.length > 0 && (
             // 가로로 긴 캡처를 여러 장 붙이면 한 줄에 다 안 들어간다 — 줄을 넘기고, 한 장이 말풍선보다 넓으면 비율을 지키며 줄인다.
             // items-start: 기본값(stretch)이면 작은 이미지가 같은 줄의 큰 이미지 높이로 늘어난다
             <div className="mb-2 flex flex-wrap items-start gap-2">
-              {block.images.map((img, i) => (
+              {images.map((src, i) => (
                 <img
                   key={i}
-                  src={img.dataUrl}
+                  src={src}
                   loading="lazy"
                   decoding="async"
                   className="max-h-20 max-w-full rounded-md border border-line"
                   alt=""
+                  onError={event => { event.currentTarget.hidden = true; }}
                 />
               ))}
             </div>
@@ -734,6 +737,7 @@ function BlockView({ block }: { block: Block }) {
           {block.text}
         </div>
       );
+    }
     case "text":
       return (
         <div className="py-0.5" style={{ userSelect: "text" }}>

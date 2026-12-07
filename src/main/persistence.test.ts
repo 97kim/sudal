@@ -85,12 +85,25 @@ test("prompt queue: 저장은 base64 를 빼고, 복원은 파일에서 다시 �
   ]);
   const onDisk = readFileSync(store.queuePath("t1"), "utf8");
   assert.equal(onDisk.includes("AQID"), false, "base64 는 images 에도 userEvent.images 에도 저장하지 않는다");
+  assert.deepEqual(JSON.parse(onDisk)[0].images, [{ name: "a.png", mime: "image/png", fileName: "a.png" }]);
+  const oldQueue = JSON.parse(onDisk);
+  oldQueue[0].images = [{ name: "a.png", mime: "image/png", filePath: img, base64: "" }];
+  writeFileSync(store.queuePath("t1"), JSON.stringify(oldQueue));
   const loaded = store.loadPromptQueue("t1");
   assert.equal(loaded.length, 2);
   assert.equal(loaded[0].images[0].base64, Buffer.from([1, 2, 3]).toString("base64"));
-  assert.deepEqual((loaded[0].userEvent as { images?: { dataUrl: string }[] }).images, [{ dataUrl: `data:image/png;base64,${Buffer.from([1, 2, 3]).toString("base64")}` }], "기록용 dataUrl 은 파일에서 다시 만든다");
+  assert.deepEqual((loaded[0].userEvent as typeof ev & { images?: unknown }).images, [{ attachment: "t1/a.png" }]);
   assert.deepEqual(loaded[1].images, []);
-  assert.equal("images" in (loaded[1].userEvent as object), false, "이미지가 사라진 항목은 dataUrl 도 없다");
+  assert.equal("images" in (loaded[1].userEvent as object), false, "이미지가 사라진 항목은 첨부 참조도 없다");
+  const large = Buffer.alloc(7 * 1024 * 1024, 1);
+  writeFileSync(img, large);
+  const reopened = new Store(dir).loadPromptQueue("t1");
+  assert.ok(Buffer.from(reopened[0].images[0].base64, "base64").equals(large), "queued Codex images above six MiB survive restart");
+  fs.truncateSync(img, 24 * 1024 * 1024 + 1);
+  const oversized = new Store(dir).loadPromptQueue("t1")[0];
+  assert.equal(oversized.images[0].filePath, fs.realpathSync(img));
+  assert.equal(oversized.images[0].base64, "", "keep the image reference without loading an oversized file");
+  assert.equal("images" in oversized.userEvent, false);
   // 첨부 디렉토리 밖 경로·틀린 MIME 은 다시 읽지 않는다(파일이 있어도)
   const outside = join(dir, "secret.txt");
   writeFileSync(outside, "top secret");
@@ -105,6 +118,35 @@ test("prompt queue: 저장은 base64 를 빼고, 복원은 파일에서 다시 �
   assert.equal(existsSync(store.queuePath("t1")), false, "스레드 삭제와 함께 지운다");
   assert.equal(existsSync(join(dir, "attachments", "t1")), false, "첨부 디렉토리도 함께 지운다");
   rmSync(dir, { recursive: true, force: true });
+});
+
+test("queued attachment names survive profile relocation and cancellation only unlinks files owned by the tab", t => {
+  const { dir, store } = tmpStore();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const tab = path.join(store.attachmentsDir(), "tab");
+  const other = path.join(store.attachmentsDir(), "other");
+  fs.mkdirSync(tab, { recursive: true });
+  fs.mkdirSync(other, { recursive: true });
+  const filePath = path.join(tab, "1-0.png");
+  fs.writeFileSync(filePath, Buffer.from("AQID", "base64"));
+  fs.writeFileSync(path.join(other, "1-0.png"), "other");
+  const image = { name: "shot.png", mime: "image/png" as const, base64: "AQID", filePath };
+  const userEvent = { type: "user_message" as const, id: "u", ts: 1, text: "", images: [{ attachment: "tab/1-0.png" }] };
+  assert.ok(store.savePromptQueue("tab", [{ id: "q", text: "", images: [image], userEvent }]));
+  const relocated = path.join(dir, "relocated");
+  fs.mkdirSync(relocated);
+  for (const part of ["attachments", "threads"]) fs.renameSync(path.join(dir, part), path.join(relocated, part));
+  const moved = new Store(relocated);
+  const [prompt] = moved.loadPromptQueue("tab");
+  assert.deepEqual(prompt.userEvent, userEvent);
+  assert.equal(prompt.images[0].base64, "AQID");
+  const otherPath = path.join(moved.attachmentsDir(), "other", "1-0.png");
+  moved.discardPromptImages("tab", [{ ...image, filePath: otherPath }, image]);
+  assert.ok(fs.existsSync(prompt.images[0].filePath));
+  assert.ok(fs.existsSync(otherPath));
+  moved.discardPromptImages("tab", prompt.images);
+  assert.ok(!fs.existsSync(prompt.images[0].filePath));
+  assert.ok(fs.existsSync(otherPath));
 });
 
 test("인계서는 디스크에 남아 앱을 껐다 켜도 살아남는다", () => {

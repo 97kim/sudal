@@ -4,6 +4,11 @@
 import fs from "fs";
 import path from "path";
 import { randomUUID } from "node:crypto";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import type { ChatEvent } from "@shared/chat-events";
+import { CHAT_ATTACHMENT_REF, CHAT_ATTACHMENT_URL } from "@shared/chat-image-source";
+import type { Provider } from "@shared/ipc";
 import { mt } from "./i18n";
 
 // 타입만 사용하므로 `import(...)` 타입 구문으로 가져온다.
@@ -14,6 +19,7 @@ type CodexUserInput = import("@openai/codex-sdk").UserInput;
 export const CHAT_IMAGE_MAX_COUNT = 4;
 /** base64 디코드 후 원본 바이트 기준 장당 상한. */
 export const CHAT_IMAGE_MAX_BYTES = 6 * 1024 * 1024;
+export const CHAT_IMAGE_MAX_TOTAL_BYTES = CHAT_IMAGE_MAX_COUNT * CHAT_IMAGE_MAX_BYTES;
 
 export type ChatImageMime = "image/png" | "image/jpeg" | "image/webp";
 
@@ -31,6 +37,23 @@ export interface StoredChatImage {
   base64: string;
   /** 디스크에 저장된 절대 경로. Codex 의 local_image 입력이 이 경로를 참조한다. */
   filePath: string;
+}
+
+export function storedImageError(images: StoredChatImage[], provider: Provider): string | undefined {
+  if (!images.length) return;
+  if (provider === "agy") return mt("session.error.agyImagesUnsupported");
+  let remaining = CHAT_IMAGE_MAX_TOTAL_BYTES;
+  for (const image of images) {
+    const size = Buffer.byteLength(image.base64, "base64");
+    if (provider === "claude" && size > CHAT_IMAGE_MAX_BYTES) {
+      return mt("session.error.image.tooLarge", {
+        name: image.name, max: CHAT_IMAGE_MAX_BYTES / 1024 / 1024, mb: (size / 1024 / 1024).toFixed(1),
+      });
+    }
+    // Queue restore uses empty data to retain the path of an oversized file.
+    if (!size || size > remaining) return mt("session.error.image.totalTooLarge", { max: CHAT_IMAGE_MAX_TOTAL_BYTES / 1024 / 1024 });
+    remaining -= size;
+  }
 }
 
 const MIME_EXTENSIONS: Record<ChatImageMime, string> = {
@@ -67,7 +90,12 @@ export type DecodeResult =
  * base64 를 검증하며 디코드한다. Buffer.from(_, "base64") 는 잘못된 문자를 조용히 버리므로
  * 정규식으로 먼저 걸러야 깨진 파일이 디스크에 남지 않는다.
  */
-export function decodeChatImage(name: string, base64: unknown): DecodeResult {
+export function decodeChatImage(
+  name: string,
+  base64: unknown,
+  maxBytes = CHAT_IMAGE_MAX_BYTES,
+  remaining = CHAT_IMAGE_MAX_TOTAL_BYTES,
+): DecodeResult {
   if (typeof base64 !== "string" || !base64.trim()) {
     return { ok: false, error: mt("session.error.image.empty", { name }) };
   }
@@ -81,18 +109,21 @@ export function decodeChatImage(name: string, base64: unknown): DecodeResult {
   if (!BASE64_RE.test(compact) || compact.length % 4 !== 0) {
     return { ok: false, error: mt("session.error.image.badBase64", { name }) };
   }
-  const bytes = Buffer.from(compact, "base64");
-  if (bytes.length === 0) {
+  const size = compact.length / 4 * 3 - (compact.endsWith("==") ? 2 : compact.endsWith("=") ? 1 : 0);
+  if (size === 0) {
     return { ok: false, error: mt("session.error.image.empty", { name }) };
   }
-  if (bytes.length > CHAT_IMAGE_MAX_BYTES) {
-    const mb = (bytes.length / 1024 / 1024).toFixed(1);
+  if (size > maxBytes) {
+    const mb = (size / 1024 / 1024).toFixed(1);
     return {
       ok: false,
-      error: mt("session.error.image.tooLarge", { name, max: CHAT_IMAGE_MAX_BYTES / 1024 / 1024, mb }),
+      error: mt("session.error.image.tooLarge", { name, max: maxBytes / 1024 / 1024, mb }),
     };
   }
-  return { ok: true, bytes };
+  if (size > remaining) {
+    return { ok: false, error: mt("session.error.image.totalTooLarge", { max: CHAT_IMAGE_MAX_TOTAL_BYTES / 1024 / 1024 }) };
+  }
+  return { ok: true, bytes: Buffer.from(compact, "base64") };
 }
 
 export type PreparedChatImage = { input: ChatImageInput; bytes: Buffer };
@@ -101,7 +132,7 @@ export type PrepareResult =
   | { ok: false; error: string };
 
 /** 장수·mime·base64 를 한 번에 검증한다. 한 장이라도 실패하면 전체를 거부한다. */
-export function prepareChatImages(images: unknown): PrepareResult {
+export function prepareChatImages(images: unknown, provider: Provider = "claude"): PrepareResult {
   if (images === undefined || images === null) return { ok: true, prepared: [] };
   if (!Array.isArray(images)) {
     return { ok: false, error: mt("session.error.image.badFormat") };
@@ -115,6 +146,8 @@ export function prepareChatImages(images: unknown): PrepareResult {
   }
 
   const prepared: PreparedChatImage[] = [];
+  const maxBytes = provider === "codex" ? Infinity : CHAT_IMAGE_MAX_BYTES;
+  let remaining = CHAT_IMAGE_MAX_TOTAL_BYTES;
   for (let i = 0; i < images.length; i++) {
     const raw = images[i] as Partial<ChatImageInput> | null;
     const name =
@@ -127,8 +160,9 @@ export function prepareChatImages(images: unknown): PrepareResult {
         error: mt("session.error.image.badMime", { name }),
       };
     }
-    const decoded = decodeChatImage(name, raw.base64);
+    const decoded = decodeChatImage(name, raw.base64, maxBytes, remaining);
     if (!decoded.ok) return { ok: false, error: decoded.error };
+    remaining -= decoded.bytes.length;
     prepared.push({
       input: { name, mime: raw.mime, base64: (raw.base64 as string).replace(/\s+/g, "") },
       bytes: decoded.bytes,
@@ -196,15 +230,124 @@ export function discardChatImageFiles(paths: string[]): void {
   }
 }
 
-/** 히스토리·렌더러 썸네일용 data URL. main 이 들고 있어야 렌더러 재렌더 시에도 남는다. */
-export function toDataUrl(image: { mime: ChatImageMime; base64: string }): string {
-  return `data:${image.mime};base64,${image.base64}`;
+export function toHistoryImages(tabId: string, images: StoredChatImage[]): { attachment: string }[] {
+  return images.map(({ filePath }) => ({ attachment: `${tabId}/${path.basename(filePath)}` }));
 }
 
-export function toHistoryImages(
-  images: { mime: ChatImageMime; base64: string }[],
-): { dataUrl: string }[] {
-  return images.map((img) => ({ dataUrl: toDataUrl(img) }));
+async function openAttachment(root: string, tabId: string, fileName: string) {
+  const target = path.join(await fs.promises.realpath(root), tabId, fileName);
+  // Neither a tab directory nor a file may redirect the read outside its own path.
+  if (path.relative(target, await fs.promises.realpath(target)) !== "") return null;
+  const file = await fs.promises.open(target, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+  try {
+    const stat = await file.stat({ bigint: true });
+    if (stat.isFile() && stat.size > 0n && stat.size <= BigInt(CHAT_IMAGE_MAX_TOTAL_BYTES)) {
+      return { file, target, device: stat.dev, inode: stat.ino, size: Number(stat.size) };
+    }
+  } catch (error) {
+    await file.close();
+    throw error;
+  }
+  await file.close();
+  return null;
+}
+
+/** Serve only app-managed image files, on demand from the desktop renderer. */
+export async function chatAttachmentResponse(root: string, request: Request): Promise<Response> {
+  const ref = request.url.startsWith(CHAT_ATTACHMENT_URL) && CHAT_ATTACHMENT_REF.exec(request.url.slice(CHAT_ATTACHMENT_URL.length));
+  if (request.method !== "GET" || !ref) return new Response(null, { status: 404 });
+  let opened: Awaited<ReturnType<typeof openAttachment>> = null;
+  let stream: fs.ReadStream | undefined;
+  try {
+    opened = await openAttachment(root, ref[1], ref[2]);
+    if (!opened) return new Response(null, { status: 404 });
+    stream = opened.file.createReadStream({ start: 0, end: opened.size - 1 });
+    return new Response(Readable.toWeb(stream) as ReadableStream<Uint8Array<ArrayBuffer>>, {
+      headers: {
+        "Content-Type": `image/${ref[3].toLowerCase() === "jpg" ? "jpeg" : ref[3].toLowerCase()}`,
+        "Content-Length": String(opened.size),
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "no-store",
+      },
+    });
+  } catch {
+    stream?.destroy();
+    await opened?.file.close().catch(() => {});
+    return new Response(null, { status: 404 });
+  }
+}
+
+/** Give the fork its own filenames so deleting either tab leaves the other intact. */
+export async function forkChatAttachments(root: string, tabId: string, newTabId: string, events: ChatEvent[]) {
+  const files: string[] = [];
+  const handled = new Set<string>();
+  const prefix: ChatEvent[] = [];
+  let dir: string | undefined;
+  const discard = () => {
+    discardChatImageFiles(files);
+    if (dir) {
+      try { fs.rmdirSync(dir); } catch { /* Clean up only the empty directory created for this fork. */ }
+    }
+  };
+  try {
+    for (const event of events) {
+      if (event.type !== "user_message" || !event.images?.some(image => "attachment" in image)) {
+        prefix.push(event);
+        continue;
+      }
+      const images = [];
+      for (const image of event.images) {
+        const ref = "attachment" in image ? CHAT_ATTACHMENT_REF.exec(image.attachment) : null;
+        if (ref?.[1] !== tabId) {
+          images.push(image);
+          continue;
+        }
+        const name = ref[2];
+        const attachment = `${newTabId}/${name}`;
+        if (!handled.has(name)) {
+          const source = await openAttachment(root, tabId, name).catch(error => {
+            // Preserve the reference to a previously missing attachment.
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+            return null;
+          });
+          if (source) {
+            try {
+              if (!dir) {
+                const targetDir = path.join(await fs.promises.realpath(root), newTabId);
+                await fs.promises.mkdir(targetDir);
+                dir = targetDir;
+              }
+              const dest = path.join(dir, name);
+              const linked = await fs.promises.link(source.target, dest).then(() => true, () => false);
+              if (linked) {
+                files.push(dest);
+                const stat = await fs.promises.lstat(dest, { bigint: true });
+                if (!stat.isFile() || stat.dev !== source.device || stat.ino !== source.inode) throw new Error("Fork attachment changed while linking");
+              } else {
+                // Read from the validated file handle even if the original name was removed.
+                const output = await fs.promises.open(dest, "wx");
+                files.push(dest);
+                try {
+                  await pipeline(source.file.createReadStream({ start: 0, end: source.size - 1 }), output.createWriteStream());
+                } finally {
+                  await output.close();
+                }
+              }
+            } finally {
+              await source.file.close();
+            }
+          }
+          handled.add(name);
+        }
+        images.push({ attachment });
+      }
+      prefix.push({ ...event, images });
+    }
+  } catch (error) {
+    discard();
+    throw error;
+  }
+  return { prefix, discard };
 }
 
 /**

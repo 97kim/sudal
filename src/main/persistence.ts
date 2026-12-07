@@ -3,17 +3,17 @@
 
 import fs from "node:fs";
 import { readChatEvents } from "./jsonl-reader";
+import { CHAT_ATTACHMENT_REF } from "@shared/chat-image-source";
 import { observePerf } from "./performance-diagnostics";
 import { HistoryCheckpoints, historyFileStamp } from "./history-checkpoint";
 import { HISTORY_PREVIEW_MIN_FILE_BYTES, readHistoryPreview } from "./history-preview";
 import path from "node:path";
-import { isInsideRel } from "./path-within";
 import type { ChatEvent } from "@shared/chat-events";
 import type { AgentIndexSnapshot } from './session-agent-index';
 import type { ProviderRateLimitDto } from "@shared/ipc";
 import { emptyModel, type WorkspaceModel } from "@shared/workspace-model";
 import { mt } from "./i18n";
-import { CHAT_IMAGE_MAX_BYTES, CHAT_IMAGE_MAX_COUNT, isChatImageMime, toHistoryImages, type StoredChatImage } from "./chat-attachments";
+import { CHAT_IMAGE_MAX_TOTAL_BYTES, CHAT_IMAGE_MAX_COUNT, discardChatImageFiles, isChatImageMime, toHistoryImages, type StoredChatImage } from "./chat-attachments";
 
 /** 탭마다 남겨 두는 "비운 대화" 보관본 수. 되돌아갈 만큼은 남기되 무한히 쌓이지는 않게. */
 const MAX_CLEARED_ARCHIVES = 10;
@@ -330,7 +330,7 @@ export class Store {
    * 지워 버리면 이름만 같고 하는 일이 다른 명령이 된다. 세션 id 는 보관본 안의 session 이벤트에 들어 있어
    * 따로 적어 두지 않아도 되돌아갈 길이 남는다.
    *
-   * 대기 중인 지시·인계서·첨부는 진행 중이던 상태라 함께 버린다(첨부 이미지의 dataUrl 은 보관본에 있다).
+   * 대기 중인 지시·인계서·첨부는 사용자 요청으로 대화를 비울 때 함께 버린다.
    */
   resetThread(tabId: string): void {
     this.onThreadReset?.(tabId);
@@ -390,24 +390,30 @@ export class Store {
   }
 
   /** 비어 있으면 파일을 지운다. 쓰기는 임시 파일 → rename 으로 끊김 없이. */
-  savePromptQueue(tabId: string, items: PersistedPrompt[]): void {
+  savePromptQueue(tabId: string, items: PersistedPrompt[]): boolean {
     const p = this.queuePath(tabId);
     try {
       if (items.length === 0) {
         fs.rmSync(p, { force: true });
-        return;
+        return true;
       }
       fs.mkdirSync(this.threadsDir, { recursive: true });
-      // base64 는 두 군데(images[].base64, userEvent.images[].dataUrl)에 있다 — 둘 다 빼고 복원 때 파일에서 다시 만든다.
+      // Save only the metadata needed to restore the queued images from disk.
+      const tabAttachments = items.some(item => item.images.length) ? this.resolveTabAttachments(tabId) : null;
       const slim = items.map((it) => ({
         ...it,
-        images: it.images.map((im) => ({ ...im, base64: "" })),
+        images: it.images.flatMap(({ name, mime, filePath }) => {
+          const fileName = this.ownedPromptImageName(tabId, filePath, tabAttachments);
+          return fileName ? [{ name, mime, fileName }] : [];
+        }),
         userEvent: it.userEvent.type === "user_message" && it.userEvent.images ? { ...it.userEvent, images: [] } : it.userEvent,
       }));
       fs.writeFileSync(`${p}.tmp`, JSON.stringify(slim), "utf8");
       fs.renameSync(`${p}.tmp`, p);
+      return true;
     } catch (e) {
       console.error(`[store] prompt queue 저장 실패 (${tabId}):`, e);
+      return false;
     }
   }
 
@@ -432,12 +438,7 @@ export class Store {
       const raw = JSON.parse(fs.readFileSync(p, "utf8")) as unknown;
       if (!Array.isArray(raw)) return [];
       // 이미지를 첨부한 적이 없으면 첨부 디렉토리가 없다 — 그래도 텍스트 지시는 복원해야 한다.
-      let attachmentsDir: string | null = null;
-      try {
-        attachmentsDir = fs.realpathSync(this.attachmentsDir());
-      } catch {
-        attachmentsDir = null;
-      }
+      const tabAttachments = this.resolveTabAttachments(tabId);
       return raw
         .slice(0, QUEUE_MAX_ITEMS)
         .filter(
@@ -445,13 +446,20 @@ export class Store {
             !!it && typeof it === "object" && typeof (it as PersistedPrompt).id === "string" && typeof (it as PersistedPrompt).text === "string" && !!(it as PersistedPrompt).userEvent,
         )
         .map((it) => {
-          const images = attachmentsDir
-            ? (Array.isArray(it.images) ? it.images : []).slice(0, CHAT_IMAGE_MAX_COUNT).flatMap((im) => this.reloadImage(im, attachmentsDir!))
-            : [];
-          // 기록용 user_message 의 dataUrl 도 파일에서 다시 만든다(디스크의 값은 믿지 않는다)
+          const images: StoredChatImage[] = [];
+          let remaining = CHAT_IMAGE_MAX_TOTAL_BYTES;
+          if (tabAttachments && Array.isArray(it.images)) {
+            for (const input of it.images.slice(0, CHAT_IMAGE_MAX_COUNT)) {
+              const image = this.reloadImage(input, tabId, tabAttachments, remaining);
+              if (!image) continue;
+              images.push(image);
+              remaining -= Buffer.byteLength(image.base64, "base64");
+            }
+          }
+          // Rebuild history references from the validated files, including for older queue records.
           const userEvent =
             it.userEvent.type === "user_message"
-              ? { ...it.userEvent, ...(images.length > 0 ? { images: toHistoryImages(images) } : { images: undefined }) }
+              ? { ...it.userEvent, images: images.length && images.every(image => image.base64) ? toHistoryImages(tabId, images) : undefined }
               : it.userEvent;
           if (userEvent.type === "user_message" && userEvent.images === undefined) delete (userEvent as { images?: unknown }).images;
           return { id: it.id.slice(0, 64), text: it.text.slice(0, 20_000), userEvent, images };
@@ -466,20 +474,67 @@ export class Store {
     return path.join(this.dir, "attachments");
   }
 
-  /** 첨부 디렉토리 안의 보통 파일이고 크기·MIME 이 맞을 때만 다시 읽는다. */
-  private reloadImage(im: unknown, attachmentsDir: string): StoredChatImage[] {
-    if (!im || typeof im !== "object") return [];
-    const { name, mime, filePath } = im as Partial<StoredChatImage>;
-    if (typeof name !== "string" || typeof filePath !== "string" || !isChatImageMime(mime)) return [];
+  private resolveTabAttachments(tabId: string): string | null {
+    if (!tabId || safeName(tabId) !== tabId) return null;
     try {
-      const real = fs.realpathSync(filePath);
-      const rel = path.relative(attachmentsDir, real);
-      if (!rel || !isInsideRel(rel)) return [];
-      const st = fs.statSync(real);
-      if (!st.isFile() || st.size > CHAT_IMAGE_MAX_BYTES) return [];
-      return [{ name: name.slice(0, 255), mime, filePath: real, base64: fs.readFileSync(real).toString("base64") }];
+      const expected = path.join(fs.realpathSync(this.attachmentsDir()), tabId);
+      return path.relative(expected, fs.realpathSync(expected)) === "" ? expected : null;
     } catch {
-      return [];
+      return null;
+    }
+  }
+
+  private ownedPromptImageName(tabId: string, filePath: string, tabAttachments: string | null): string | null {
+    const name = path.basename(filePath);
+    if (!CHAT_ATTACHMENT_REF.test(`${tabId}/${name}`)) return null;
+    const original = path.join(this.attachmentsDir(), tabId, name);
+    const owned = path.relative(original, filePath) === "" ||
+      (tabAttachments && path.relative(path.join(tabAttachments, name), filePath) === "");
+    return owned ? name : null;
+  }
+
+  discardPromptImages(tabId: string, images: StoredChatImage[]): void {
+    if (!images.length) return;
+    const tabAttachments = this.resolveTabAttachments(tabId);
+    if (!tabAttachments) return;
+    discardChatImageFiles(images.flatMap(({ filePath }) => {
+      const name = this.ownedPromptImageName(tabId, filePath, tabAttachments);
+      return name ? [path.join(tabAttachments, name)] : [];
+    }));
+  }
+
+  /** 첨부 디렉토리 안의 보통 파일이고 크기·MIME 이 맞을 때만 다시 읽는다. */
+  private reloadImage(im: unknown, tabId: string, tabAttachments: string, maxBytes: number): StoredChatImage | null {
+    if (!im || typeof im !== "object") return null;
+    const { name, mime, filePath, fileName } = im as Partial<StoredChatImage> & { fileName?: unknown };
+    if (typeof name !== "string" || !isChatImageMime(mime)) return null;
+    const storedName = typeof fileName === "string" ? fileName :
+      typeof filePath === "string" ? this.ownedPromptImageName(tabId, filePath, tabAttachments) : null;
+    if (!storedName || CHAT_ATTACHMENT_REF.exec(`${tabId}/${storedName}`)?.[2] !== storedName) return null;
+    try {
+      const expected = path.join(tabAttachments, storedName);
+      const real = fs.realpathSync(expected);
+      if (path.relative(expected, real) !== "") return null;
+      const metadata = { name: name.slice(0, 255), mime, filePath: real };
+      const fd = fs.openSync(real, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
+      try {
+        const st = fs.fstatSync(fd);
+        if (!st.isFile() || st.size === 0) return null;
+        if (st.size > maxBytes) return { ...metadata, base64: "" };
+        const bytes = Buffer.allocUnsafe(st.size + 1);
+        let length = 0;
+        while (length < bytes.length) {
+          const count = fs.readSync(fd, bytes, length, bytes.length - length, null);
+          if (count === 0) break;
+          length += count;
+        }
+        if (length !== st.size) return { ...metadata, base64: "" };
+        return { ...metadata, base64: bytes.subarray(0, length).toString("base64") };
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch {
+      return null;
     }
   }
 

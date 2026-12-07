@@ -24,7 +24,7 @@ import type { ConsoleLine, NetFailure } from "@shared/browser-diagnostics";
 import { tabTitle as sharedTabTitle, type TabMeta } from "@shared/workspace-model";
 import { mainI18n, mt } from "./i18n";
 import { verifyOutputText } from "@shared/verify";
-import { CHAT_IMAGE_MAX_BYTES, CHAT_IMAGE_MAX_COUNT, prepareChatImages, type PreparedChatImage } from "./chat-attachments";
+import { CHAT_IMAGE_MAX_TOTAL_BYTES, CHAT_IMAGE_MAX_COUNT, prepareChatImages, type PreparedChatImage } from "./chat-attachments";
 
 /** 이름 없는 탭의 표시 제목은 지금 언어로. */
 const tabTitle = (t: TabMeta): string => sharedTabTitle(t, mt("shared.untitledTab"));
@@ -101,7 +101,7 @@ type Json = unknown;
 const BUSY: SessionStatus[] = ["running", "queued", "waiting_permission"];
 /** 한 줄(요청 하나)의 최대 바이트. 넘으면 연결을 끊는다 — 개행 없는 입력이 메모리에 쌓이지 않게. */
 const MAX_LINE_BYTES = 1024 * 1024;
-const MAX_IMAGE_LINE_BYTES = MAX_LINE_BYTES + CHAT_IMAGE_MAX_COUNT * (4 * Math.ceil(CHAT_IMAGE_MAX_BYTES / 3));
+const MAX_IMAGE_LINE_BYTES = MAX_LINE_BYTES + 4 * (Math.ceil(CHAT_IMAGE_MAX_TOTAL_BYTES / 3) + CHAT_IMAGE_MAX_COUNT);
 /** 연결 하나가 동시에 걸어 둘 수 있는 요청 수(wait 를 무한정 쌓지 못하게). */
 const MAX_INFLIGHT = 8;
 
@@ -523,10 +523,8 @@ export class ControlServer {
         if (model) patch.model = model;
         const title = params.title !== undefined ? this.requireString(params, "title") : undefined;
         const prompt = params.prompt !== undefined ? this.requireString(params, "prompt") : undefined;
-        const images = this.parseImages(params.images);
-        if (images.length && (provider ?? this.deps.defaultNewTabProvider()) === "agy") {
-          throw new ControlError(mt("session.error.agyImagesUnsupported"), "unsupported");
-        }
+        const targetProvider = patch.provider ?? this.deps.defaultNewTabProvider();
+        const images = this.parseImages(params.images, targetProvider);
         const shouldSend = !!prompt || images.length > 0;
         // 호출자는 워크스페이스 선택용이다. 작업 위임 관계는 명시한 부모에만 연결한다.
         const parent = params.parent !== undefined ? this.resolveTab(this.requireString(params, "parent")) : undefined;
@@ -558,10 +556,8 @@ export class ControlServer {
       case "tab.send": {
         const tab = this.resolveTab(params.tab);
         if (params.wait === true) this.rejectSelfWait(tab, params);
-        const images = this.parseImages(params.images);
-        if (images.length && this.deps.snapshot(tab.id).provider === "agy") {
-          throw new ControlError(mt("session.error.agyImagesUnsupported"), "unsupported");
-        }
+        const provider = this.deps.snapshot(tab.id).provider;
+        const images = this.parseImages(params.images, provider);
         const text = params.text === undefined && images.length ? "" : this.requireString(params, "text");
         const cursor = params.wait === true ? this.deps.controlEventCursor(tab.id) : null;
         const r = await this.deps.send(tab.id, text, images);
@@ -756,8 +752,10 @@ export class ControlServer {
     return s;
   }
 
-  private parseImages(value: unknown): PreparedChatImage[] {
-    const result = prepareChatImages(value);
+  private parseImages(value: unknown, provider: Provider): PreparedChatImage[] {
+    if (provider === "agy" && Array.isArray(value) && value.length > 0)
+      throw new ControlError(mt("session.error.agyImagesUnsupported"), "unsupported");
+    const result = prepareChatImages(value, provider);
     if (!result.ok) throw new ControlError(result.error);
     return result.prepared;
   }
