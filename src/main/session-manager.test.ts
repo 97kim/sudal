@@ -11,6 +11,7 @@ import {
   type SessionSnapshot,
 } from "./session-manager";
 import { ZERO_USAGE, type ChatEvent } from "@shared/chat-events";
+import { Store } from "./persistence";
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -77,6 +78,40 @@ test("completion notification receives a bounded live preview without reopening 
   assert.deepEqual(previews, [("Final answer. " + "x".repeat(140)).slice(0, 140), "Background finished.", "", undefined]);
   assert.equal(reads, restoredReads);
   sessions.shutdown();
+});
+
+test("fork history is persisted silently and the next live completion is emitted once", t => {
+  const root = mkdtempSync(join(tmpdir(), "wb-fork-notifications-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const store = new Store(root);
+  const emitted: { event: ChatEvent; preview?: string }[] = [];
+  const sessions = new SessionManager({
+    emit: (_tab, event, preview) => { emitted.push({ event, preview }); },
+    claudeRuntime: async () => { throw Error("unused"); },
+    codexRuntime: async () => { throw Error("unused"); },
+    store,
+  });
+  const completion = (ts: number): ChatEvent => ({
+    type: "turn_result", ts, usage: ZERO_USAGE, costUsd: 0, durationMs: 5, numTurns: 1, modelUsage: {}, isError: false,
+  });
+  const older: ChatEvent[] = [
+    { type: "user_message", ts: 1, id: "u", text: "old question" },
+    { type: "permission_request", ts: 2, requestId: "r", toolUseId: "tool", tool: "Bash", input: {}, canAlwaysAllow: false },
+    { type: "permission_resolved", ts: 3, requestId: "r", behavior: "allow" },
+    { type: "assistant_text", ts: 4, blockId: "old", text: "old answer" },
+    completion(5),
+  ];
+  sessions.adoptFork("fork", { provider: "codex", cwd: root, policy: "ask", sessionId: "new-thread" }, older);
+  store.flush();
+  assert.deepEqual(new Store(root).readEvents("fork").slice(0, older.length), older);
+  assert.deepEqual(emitted.map(({ event }) => event.type), ["session", "status", "notice"]);
+
+  sessions.note("fork", { type: "assistant_text", ts: 6, blockId: "new", text: "new answer" });
+  const result = completion(7);
+  sessions.note("fork", result);
+  assert.deepEqual(emitted.filter(({ event }) => event.type === "turn_result"), [{ event: result, preview: "new answer" }]);
+  sessions.shutdown();
+  store.flush();
 });
 
 test("추론 강도는 복원되고 모델·제공자 변경 시 초기화된다", () => {

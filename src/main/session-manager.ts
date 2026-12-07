@@ -1184,7 +1184,9 @@ export class SessionManager {
     s.sessionId = cfg.sessionId;
     this.deps.onMeta?.(tabId, { provider: cfg.provider, cwd: cfg.cwd, model: cfg.model, effort: cfg.effort, policy: cfg.policy, sessionId: cfg.sessionId });
     const now = Date.now();
-    for (const e of prefix) this.record(s, e);
+    // The new tab reads its copied history through the history API. Only fresh
+    // events should reach alerts and other live-event listeners.
+    for (const e of prefix) this.record(s, e, "history");
     this.record(s, { type: "session", ts: now, sessionId: cfg.sessionId, provider: cfg.provider, ...(cfg.model ? { model: cfg.model } : {}) });
     this.record(s, { type: "status", ts: now, status: "idle" });
     this.record(s, { type: "notice", ts: now, level: "notice", ...appMsg("session.msg.forked") });
@@ -2188,11 +2190,11 @@ export class SessionManager {
     if (event.type === "tool_use" && readCodexAgentInput(event.input)) s.agentToolIds.add(event.toolUseId);
   }
 
-  private record(s: Session, e: ChatEvent) {
+  private record(s: Session, e: ChatEvent, source: "live" | "history" = "live") {
     this.restoreHistory(s);
     // 생각 조각은 화면에만 흘리고 기록·메모리엔 남기지 않는다(양이 크고 다시 볼 일이 없다).
     if (e.type === "thinking_delta" || e.type === "subagent_activity" || (e.type === "tool_use" && e.preview) || (e.type === "verify" && e.partial)) {
-      this.deps.emit(s.tabId, e);
+      if (source === "live") this.deps.emit(s.tabId, e);
       return;
     }
     this.rememberEvent(s, e);
@@ -2202,7 +2204,7 @@ export class SessionManager {
     // 나중에 기록을 통째로 불러올 때 "이미 가진 것" 에 실시간으로 받은 것도 포함되게 한다.
     if (s.dedupe) indexEvent(s.dedupe, e);
     this.deps.store?.appendEvent(s.tabId, e);
-    this.deps.emit(s.tabId, e, s.completionPreview.observe(e));
+    if (source === "live") this.deps.emit(s.tabId, e, s.completionPreview.observe(e));
   }
 
   private waitPermission(
