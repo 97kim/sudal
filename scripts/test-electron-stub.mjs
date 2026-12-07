@@ -12,6 +12,7 @@ const NAMES = [
   "nativeTheme",
   "Notification",
   "powerMonitor",
+  "protocol",
   "safeStorage",
   "session",
   "shell",

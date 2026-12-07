@@ -3,17 +3,21 @@ import assert from "node:assert/strict";
 import fs from "fs";
 import os from "os";
 import path from "path";
+import type { UserMessageEvent } from "@shared/chat-events";
+import { CHAT_ATTACHMENT_URL, chatHistoryImageSrc } from "@shared/chat-image-source";
 import {
   CHAT_IMAGE_MAX_BYTES,
   CHAT_IMAGE_MAX_COUNT,
+  CHAT_IMAGE_MAX_TOTAL_BYTES,
   attachmentFileName,
   buildClaudeUserMessage,
   buildCodexInput,
+  chatAttachmentResponse,
   decodeChatImage,
   extensionForMime,
+  forkChatAttachments,
   prepareChatImages,
   saveChatImages,
-  toDataUrl,
   toHistoryImages,
   type ChatImageInput,
 } from "./chat-attachments";
@@ -93,6 +97,16 @@ test("prepareChatImages: 4장까지는 통과", () => {
   assert.equal(got.ok ? got.prepared.length : 0, CHAT_IMAGE_MAX_COUNT);
 });
 
+test("Codex accepts a larger image within the same combined memory budget", () => {
+  const large = image({ base64: Buffer.alloc(CHAT_IMAGE_MAX_TOTAL_BYTES).toString("base64") });
+  const accepted = prepareChatImages([large], "codex");
+  assert.equal(accepted.ok && accepted.prepared[0].bytes.length, CHAT_IMAGE_MAX_TOTAL_BYTES);
+  const over = prepareChatImages([large, image()], "codex");
+  assert.match(over.ok ? "" : over.error, /24 MiB/);
+  const claude = prepareChatImages([large], "claude");
+  assert.match(claude.ok ? "" : claude.error, /6MB/);
+});
+
 test("prepareChatImages: 지원하지 않는 mime 은 전체 거부", () => {
   const got = prepareChatImages([image(), image({ mime: "image/gif" as never })]);
   assert.equal(got.ok, false);
@@ -162,18 +176,70 @@ test("saveChatImages: 빈 배열이면 디렉토리도 만들지 않는다", () 
   assert.equal(fs.existsSync(baseDir), false);
 });
 
-test("toDataUrl / toHistoryImages: mime 별 data URL 조립", () => {
-  assert.equal(
-    toDataUrl({ mime: "image/webp", base64: "AAAA" }),
-    "data:image/webp;base64,AAAA",
-  );
-  assert.deepEqual(
-    toHistoryImages([
-      { mime: "image/png", base64: "AAAA" },
-      { mime: "image/jpeg", base64: "BBBB" },
-    ]),
-    [{ dataUrl: "data:image/png;base64,AAAA" }, { dataUrl: "data:image/jpeg;base64,BBBB" }],
-  );
+test("history references load lazily and a fork survives deletion of the source file", async t => {
+  const baseDir = fs.mkdtempSync(path.join(os.tmpdir(), "chat-history-attach-"));
+  t.after(() => fs.rmSync(baseDir, { recursive: true, force: true }));
+  const prepared = prepareChatImages([image()]);
+  assert.ok(prepared.ok);
+  const saved = saveChatImages({ baseDir, threadId: "old", images: prepared.prepared, now: 1 });
+  assert.ok(saved.ok);
+  const images = toHistoryImages("old", saved.stored);
+  const legacy = { dataUrl: "data:image/webp;base64,AAAA" };
+  assert.deepEqual(images, [{ attachment: "old/1-0.png" }]);
+  assert.equal(chatHistoryImageSrc(legacy), legacy.dataUrl);
+  const event: UserMessageEvent = { type: "user_message", id: "u", ts: 1, text: "", images: [...images, legacy] };
+  const fork = await forkChatAttachments(baseDir, "old", "new", [event, { ...event, id: "u2" }]);
+  assert.deepEqual(fs.readdirSync(path.join(baseDir, "new")), ["1-0.png"]);
+  fs.unlinkSync(saved.stored[0].filePath);
+  assert.deepEqual(fork.prefix[0], { ...event, images: [{ attachment: "new/1-0.png" }, legacy] });
+
+  const request = (ref: string) => chatAttachmentResponse(baseDir, new Request(CHAT_ATTACHMENT_URL + ref));
+  const preview = await request("new/1-0.png");
+  assert.equal(preview.headers.get("Content-Type"), "image/png");
+  assert.equal(Buffer.from(await preview.arrayBuffer()).toString("base64"), PNG_BASE64);
+  for (const invalid of ["new/a.svg", "new/%2e%2e%2f1-0.png", "new/1-0.png?x", "old/1-0.png"]) {
+    assert.equal((await request(invalid)).status, 404, invalid);
+  }
+  fs.truncateSync(path.join(baseDir, "new", "1-0.png"), CHAT_IMAGE_MAX_TOTAL_BYTES + 1);
+  assert.equal((await request("new/1-0.png")).status, 404);
+  fork.discard();
+  assert.equal(fs.existsSync(path.join(baseDir, "new")), false);
+});
+
+test("attachment previews refuse a tab directory redirected outside the attachment root", async t => {
+  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), "chat-attach-link-"));
+  t.after(() => fs.rmSync(fixture, { recursive: true, force: true }));
+  const root = path.join(fixture, "attachments");
+  const outside = path.join(fixture, "outside");
+  fs.mkdirSync(root);
+  fs.mkdirSync(outside);
+  fs.writeFileSync(path.join(outside, "1-0.png"), Buffer.from(PNG_BASE64, "base64"));
+  fs.symlinkSync(outside, path.join(root, "tab"), "junction");
+  const result = await chatAttachmentResponse(root, new Request(CHAT_ATTACHMENT_URL + "tab/1-0.png"));
+  assert.equal(result.status, 404);
+});
+
+test("a fork copies bytes from the opened attachment when the original name disappears before linking", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "chat-attach-fork-race-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const source = path.join(root, "old", "1-0.jpg");
+  fs.mkdirSync(path.dirname(source));
+  fs.writeFileSync(source, Buffer.from("AQID", "base64"));
+  const originalLink = fs.promises.link;
+  t.mock.method(fs.promises, "link", async (from: string, to: string) => {
+    await fs.promises.unlink(from);
+    await originalLink(from, to);
+  });
+  const event: UserMessageEvent = { type: "user_message", id: "u", ts: 1, text: "", images: [{ attachment: "old/1-0.jpg" }] };
+  const fork = await forkChatAttachments(root, "old", "new", [event]);
+  assert.ok(!fs.existsSync(source));
+  const request = new Request(CHAT_ATTACHMENT_URL + "new/1-0.jpg");
+  const preview = await chatAttachmentResponse(root, request);
+  assert.equal(preview.headers.get("Content-Type"), "image/jpeg");
+  assert.equal(Buffer.from(await preview.arrayBuffer()).toString("base64"), "AQID");
+  const post = await chatAttachmentResponse(root, new Request(request.url, { method: "POST" }));
+  assert.equal(post.status, 404);
+  fork.discard();
 });
 
 test("buildClaudeUserMessage: 이미지 블록이 앞, 텍스트가 뒤", () => {

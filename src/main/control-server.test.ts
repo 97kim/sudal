@@ -328,17 +328,18 @@ test("CLI: tab new and tab send deliver image attachments over the control socke
   try {
     writeFileSync(join(dir, first), large);
     writeFileSync(join(dir, second), png);
-    writeFileSync(join(dir, "too-large.png"), Buffer.concat([large, Buffer.alloc(1)]));
+    const bigger = Buffer.concat([large, Buffer.alloc(1)]);
+    writeFileSync(join(dir, "large-codex.png"), bigger);
     writeFileSync(join(dir, "wrong.png"), "not a PNG");
     mkdirSync(join(dir, "directory.png"));
     await server.start();
 
-    const created = JSON.parse((await run("new", "--provider", "codex", "--attach", first)).stdout);
+    const created = JSON.parse((await run("new", "--provider", "codex", "--attach", "large-codex.png")).stdout);
     assert.equal(created.send.ok, true);
     assert.equal(sent[0][0], created.tab.id);
     assert.equal(sent[0][1], "", "tab new can send an image without a prompt");
-    assert.equal(sent[0][2]?.[0].input.name, first);
-    assert.ok(sent[0][2]?.[0].bytes.equals(large), "a six MiB file arrives in full");
+    assert.equal(sent[0][2]?.[0].input.name, "large-codex.png");
+    assert.ok(sent[0][2]?.[0].bytes.equals(bigger), "a file above six MiB arrives in full for Codex");
 
     const result = JSON.parse((await run(
       "send", "--tab", "t1", "--text", "비교해 줘",
@@ -359,12 +360,14 @@ test("CLI: tab new and tab send deliver image attachments over the control socke
       [["new", "--attach="], /needs a value/],
       [["new", "--attach", "report.pdf"], /Only PNG/],
       [["new", "--attach", "wrong.png"], /Only PNG/],
-      [["new", "--attach", "too-large.png"], /6 MiB/],
+      [["new", "--provider", "claude", "--attach", "large-codex.png"], /6\s*MB/],
+      [["new", "--provider", "codex", "--attach", "large-codex.png", "--attach", first, "--attach", first, "--attach", first], /24 MiB/],
       [["new", "--attach", "directory.png"], /Could not read/],
       [["new", "--attach", second, "--attach", "missing.png"], /Could not read/],
       [["new", ...tooMany], /up to 4/],
       [["status", "--attach", second], /available on tab new and tab send/],
       [["new", "--provider", "antigravity", "--attach", second], /Antigravity/],
+      [["new", "--provider", "antigravity", "--attach", "large-codex.png"], /Antigravity/],
     ] as const) {
       await assert.rejects(run(...args), (error: Error & { stdout?: string }) => message.test(JSON.parse(error.stdout ?? "{}").error?.message));
     }
@@ -372,7 +375,7 @@ test("CLI: tab new and tab send deliver image attachments over the control socke
     deps.defaultNewTabProvider = () => "agy";
     const snapshot = deps.snapshot;
     deps.snapshot = (tabId) => ({ ...snapshot(tabId), provider: "agy" });
-    for (const args of [["new", "--cwd", dir, "--attach", second], ["send", "--tab", "t1", "--attach", second]]) {
+    for (const args of [["new", "--cwd", dir, "--attach", second], ["send", "--tab", "t1", "--attach", "large-codex.png"]]) {
       await assert.rejects(run(...args), (error: Error & { stdout?: string }) => JSON.parse(error.stdout ?? "{}").error?.code === "unsupported");
     }
     assert.equal(calls.length, before, "invalid attachments neither send a partial message nor create a tab");

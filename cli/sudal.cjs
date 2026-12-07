@@ -10,7 +10,7 @@ const path = require("node:path");
 
 // Keep the CLI checks aligned with the chat limits in src/main/chat-attachments.ts.
 const IMAGE_MAX_COUNT = 4;
-const IMAGE_MAX_BYTES = 6 * 1024 * 1024;
+const IMAGE_MAX_TOTAL_BYTES = 24 * 1024 * 1024;
 const IMAGE_EXTENSIONS = new Map([
   [".png", "image/png"],
   [".jpg", "image/jpeg"],
@@ -56,7 +56,7 @@ const MESSAGES = {
     attachCommand: "--attach는 tab new와 tab send에서 사용할 수 있습니다.",
     attachCount: "이미지는 한 메시지에 {{max}}장까지 첨부할 수 있습니다.",
     attachFormat: "{{name}}: PNG, JPEG, WebP 이미지만 첨부할 수 있습니다.",
-    attachSize: "{{name}}: 이미지 크기는 장당 {{max}} MiB 이하여야 합니다.",
+    attachSize: "이미지 첨부 용량 합계는 {{max}} MiB 이하여야 합니다.",
     attachRead: "{{name}}: 이미지 파일을 읽을 수 없습니다. 경로와 파일 상태를 확인하세요.",
     timeout: "응답이 {{sec}}초 안에 오지 않았습니다.",
     badResponse: "응답을 읽지 못했습니다: {{line}}",
@@ -122,7 +122,7 @@ const MESSAGES = {
 
   <sel> = self(이 명령을 부른 에이전트의 탭) | active(화면에서 보고 있는 탭) | 탭 id | 정확한 제목 | 유일한 제목 접두
   --text / --prompt 에 "-" 를 주면 stdin 에서 읽는다.
-  --attach는 Codex·Claude 탭에서 PNG·JPEG·WebP 이미지 최대 4장(장당 6 MiB)을 보낸다. 상대 경로는 명령을 실행한 폴더 기준이다. 이미지만 보낼 때는 --text / --prompt를 생략한다.
+  --attach는 Codex·Claude 탭에 PNG·JPEG·WebP 이미지 최대 4장을 보낸다. Codex는 합계 24 MiB, Claude는 장당 6 MiB까지 가능하다. 상대 경로는 명령을 실행한 폴더 기준이다. 이미지만 보낼 때는 --text / --prompt를 생략한다.
 `,
   },
   en: {
@@ -130,7 +130,7 @@ const MESSAGES = {
     attachCommand: "--attach is available on tab new and tab send.",
     attachCount: "A message can include up to {{max}} images.",
     attachFormat: "{{name}}: Only PNG, JPEG, and WebP images can be attached.",
-    attachSize: "{{name}}: Each image must be at most {{max}} MiB.",
+    attachSize: "Images must be at most {{max}} MiB in total.",
     attachRead: "{{name}}: Could not read the image. Check the path and the file.",
     timeout: "No response within {{sec}} seconds.",
     badResponse: "Could not read the response: {{line}}",
@@ -196,7 +196,7 @@ const MESSAGES = {
 
   <sel> = self (the tab of the agent running this command) | active (the tab shown in the app) | tab id | exact title | unique title prefix
   Pass "-" to --text / --prompt to read it from stdin.
-  --attach sends up to 4 PNG, JPEG, or WebP images (6 MiB each) to a Codex or Claude tab. Relative paths start from your current directory. For an image-only message, omit --text / --prompt.
+  --attach sends up to 4 PNG, JPEG, or WebP images. Codex accepts up to 24 MiB in total, and Claude accepts up to 6 MiB per image. Relative paths start from your current directory. For an image-only message, omit --text / --prompt.
 `,
   },
 };
@@ -257,6 +257,7 @@ function readAttachments(value) {
   if (value === undefined) return undefined;
   const files = Array.isArray(value) ? value : [value];
   if (files.length > IMAGE_MAX_COUNT) fail(t("attachCount", { max: IMAGE_MAX_COUNT }), "bad_request");
+  let remaining = IMAGE_MAX_TOTAL_BYTES;
   return files.map((file) => {
     if (!file.trim()) fail(t("valueNeeded", { flag: "attach" }), "bad_request");
     const name = path.basename(file);
@@ -268,7 +269,7 @@ function readAttachments(value) {
       try {
         const stat = fs.fstatSync(fd);
         if (!stat.isFile() || stat.size === 0) fail(t("attachRead", { name }), "bad_request");
-        if (stat.size > IMAGE_MAX_BYTES) fail(t("attachSize", { name, max: IMAGE_MAX_BYTES / 1024 / 1024 }), "bad_request");
+        if (stat.size > remaining) fail(t("attachSize", { max: IMAGE_MAX_TOTAL_BYTES / 1024 / 1024 }), "bad_request");
         const bytes = Buffer.allocUnsafe(stat.size + 1);
         let total = 0;
         while (total < bytes.length) {
@@ -279,6 +280,7 @@ function readAttachments(value) {
         if (total !== stat.size) fail(t("attachRead", { name }), "bad_request");
         const image = bytes.subarray(0, total);
         if (!hasImageHeader(image, mime)) fail(t("attachFormat", { name }), "bad_request");
+        remaining -= total;
         return { name, mime, base64: image.toString("base64") };
       } finally {
         fs.closeSync(fd);

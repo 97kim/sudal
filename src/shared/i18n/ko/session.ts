@@ -40,6 +40,7 @@ export const session = {
       dataPrefix: "{{name}}: data: 접두사를 제외한 순수 base64 만 보낼 수 있습니다.",
       badBase64: "{{name}}: 이미지 데이터가 올바른 base64 가 아닙니다.",
       tooLarge: "{{name}}: 이미지 1장은 최대 {{max}}MB 까지 첨부할 수 있습니다. ({{mb}}MB)",
+      totalTooLarge: "한 메시지에 첨부하는 이미지의 합계는 {{max}} MiB 이하여야 합니다.",
       badFormat: "이미지 첨부 형식이 올바르지 않습니다.",
       tooMany: "이미지는 최대 {{max}}장까지 첨부할 수 있습니다. ({{requested}}장 요청)",
       defaultName: "이미지 {{n}}",

@@ -1239,54 +1239,54 @@
   resolved "https://registry.yarnpkg.com/@noble/hashes/-/hashes-2.4.0.tgz#e6a3e98edbed3c8659b28bb8f9b18ca02ec8ea4b"
   integrity sha512-X5XaVWZIBCT7HHZGm5I7ZQXDwLG+bGXuSrMQAW+7Zvl87h1kmc1ZB1VSRJcpUfoUrGQp4Fkoxm5kZ+Ms+aW+eA==
 
-"@openai/codex-darwin-arm64@npm:@openai/codex@0.162.1-darwin-arm64":
-  version "0.162.1-darwin-arm64"
-  resolved "https://registry.yarnpkg.com/@openai/codex/-/codex-0.162.1-darwin-arm64.tgz#37ddad316061f7bdba02cbd2125f7d0940df6922"
-  integrity sha512-YVXpg57itBuQxjofay3KDF5UbnZF4Y1ZmNFzUCz0ZQiQN+DndxOjN5V87rnXvPaC4qCPO2El74DzewoBP8JyPQ==
+"@openai/codex-darwin-arm64@npm:@openai/codex@0.174.0-darwin-arm64":
+  version "0.174.0-darwin-arm64"
+  resolved "https://registry.yarnpkg.com/@openai/codex/-/codex-0.174.0-darwin-arm64.tgz#eafb4e8e3e3e5755d73342c41a49f1c2939d4fe4"
+  integrity sha512-ie0JZzv1LN9jfbD8qNHYFSFNKdcaupfzHyxlXEyIpmyImAOq3Hf5Gj0FvQybgPIj7whAbypDM7Ym8ykf2AVANA==
 
-"@openai/codex-darwin-x64@npm:@openai/codex@0.162.1-darwin-x64":
-  version "0.162.1-darwin-x64"
-  resolved "https://registry.yarnpkg.com/@openai/codex/-/codex-0.162.1-darwin-x64.tgz#a4ae0fd033d68a9dcd294db61ca078d834402539"
-  integrity sha512-0/WHRhbUnM1wAjfyCO54Q8s4vQRxLVBbqW6XuQf7rZTEMTYPKRIQU9aPeRgjG653ZCSjtBrslWQ+G9urY9CksQ==
+"@openai/codex-darwin-x64@npm:@openai/codex@0.174.0-darwin-x64":
+  version "0.174.0-darwin-x64"
+  resolved "https://registry.yarnpkg.com/@openai/codex/-/codex-0.174.0-darwin-x64.tgz#17e4c33afcf2b699cab78e036913930bd71df712"
+  integrity sha512-1LyS4j3cZMJ3Hcad2z9nYWw+c/NXBQTlTfbKJJEXtK4scp3ukqBmo8Zy34GGNgm6k83HF9LYBmSxgt+nom6O5g==
 
-"@openai/codex-linux-arm64@npm:@openai/codex@0.162.1-linux-arm64":
-  version "0.162.1-linux-arm64"
-  resolved "https://registry.yarnpkg.com/@openai/codex/-/codex-0.162.1-linux-arm64.tgz#930a406bc6fd131097f2d2f0f9ff811c44c628c1"
-  integrity sha512-Ss7W/SrKtQFNaMtSojNoiykJgX+iDC8daM+YrcvgmJADtQPk0cd3w6Dna4CYH2CYvf9nQranj69fpcTzZ3sQIQ==
+"@openai/codex-linux-arm64@npm:@openai/codex@0.174.0-linux-arm64":
+  version "0.174.0-linux-arm64"
+  resolved "https://registry.yarnpkg.com/@openai/codex/-/codex-0.174.0-linux-arm64.tgz#7aa41958f43fb0db1bb17b14dfc39b2579fbd479"
+  integrity sha512-CtIXduWiXm0+Nx1W2KAb0dtgs7WFm5acm8Je/eVqLbVqLIqmRCGZh9kMlGo66Uq+55SudhPpwjSTIeFBe/cmzw==
 
-"@openai/codex-linux-x64@npm:@openai/codex@0.162.1-linux-x64":
-  version "0.162.1-linux-x64"
-  resolved "https://registry.yarnpkg.com/@openai/codex/-/codex-0.162.1-linux-x64.tgz#064b1593c031f8725b66d6cb111f9ce9de315375"
-  integrity sha512-cjK2mdHIfEepZ1lQ1MX3aTQC+8ncIsvnacl/6vI2dIIcfP8/MrhTQ2+qRlkXFNDzJSj1d36quIszP+3/4CUJWQ==
+"@openai/codex-linux-x64@npm:@openai/codex@0.174.0-linux-x64":
+  version "0.174.0-linux-x64"
+  resolved "https://registry.yarnpkg.com/@openai/codex/-/codex-0.174.0-linux-x64.tgz#ee8aece72f43645eb20602ae03f12a5a8203f4ee"
+  integrity sha512-QLkH+KleMFfkEZpVojdhbJkjSKpVi01CHu43KM8aeQ/prbp+6q1184cs061kFRdpSVI94xnKG85+iVfXAj0L8Q==
 
-"@openai/codex-sdk@^0.162.1":
-  version "0.162.1"
-  resolved "https://registry.yarnpkg.com/@openai/codex-sdk/-/codex-sdk-0.162.1.tgz#ddd70c2c7d7a40cf7f34c715f355f74708d36a11"
-  integrity sha512-oG3u4y8Zq9t5QvlABcGo0cby/E2d6nrYZq71F/JBy2VOsOoqhhaMlbA7/35SWsykYGouL+T+3RgRT2X/xE+Y1g==
+"@openai/codex-sdk@^0.174.0":
+  version "0.174.0"
+  resolved "https://registry.yarnpkg.com/@openai/codex-sdk/-/codex-sdk-0.174.0.tgz#781c4dc3b55660e1cb431b0880e5d4575878ec93"
+  integrity sha512-0gpzKieyTn34ayAN11OEiOSfgS5lFX9RTichBgxLCvEdw16m0X4X4yaMTrTi5I+/lhPIRDcCMpsvloQZbjLVAQ==
   dependencies:
-    "@openai/codex" "0.162.1"
+    "@openai/codex" "0.174.0"
 
-"@openai/codex-win32-arm64@npm:@openai/codex@0.162.1-win32-arm64":
-  version "0.162.1-win32-arm64"
-  resolved "https://registry.yarnpkg.com/@openai/codex/-/codex-0.162.1-win32-arm64.tgz#e57bd1d70111df6ee856ae58dad29e4c2b2fb269"
-  integrity sha512-teVVACnEcupkR6XSmUQKwlGg/oA15d1DQDPVSoAfilHgctPEpTi5y11jYS6JhJO+AFnYM84gyo5SOS5vlnCQSg==
+"@openai/codex-win32-arm64@npm:@openai/codex@0.174.0-win32-arm64":
+  version "0.174.0-win32-arm64"
+  resolved "https://registry.yarnpkg.com/@openai/codex/-/codex-0.174.0-win32-arm64.tgz#67a715190c3f565f3f1d867b40a20cb2c175bd43"
+  integrity sha512-m5z48pFiVAJVyi2ThBVr8r//uzGWCpa2zEFkFQH16Cw3dYhNySjQddfaVpp/3Qfslrc1o+52eSiN/eLppsVjEw==
 
-"@openai/codex-win32-x64@npm:@openai/codex@0.162.1-win32-x64":
-  version "0.162.1-win32-x64"
-  resolved "https://registry.yarnpkg.com/@openai/codex/-/codex-0.162.1-win32-x64.tgz#2116091e9bd891cf81fbd73475a453c3eacca0c3"
-  integrity sha512-dfl4MhHuEi0ARKyNmrTxk+RQmsWNCQAoVLUtrYq+yrW1C8P2sg5ziwgHUUACHjYLKuACV7ARH5Nq5pnCz3GlaQ==
+"@openai/codex-win32-x64@npm:@openai/codex@0.174.0-win32-x64":
+  version "0.174.0-win32-x64"
+  resolved "https://registry.yarnpkg.com/@openai/codex/-/codex-0.174.0-win32-x64.tgz#2f170ffa49f97cab598a7f734acfa9a57f862c65"
+  integrity sha512-mtEih+wFTZwiWqY+zpuf7PIknEDUUAob5s3Cr5uRu4YeNYUZr9kJrNEZGLmYLs23gUj4Xu4kja1MpKiEr7DlEQ==
 
-"@openai/codex@0.162.1":
-  version "0.162.1"
-  resolved "https://registry.yarnpkg.com/@openai/codex/-/codex-0.162.1.tgz#7ff2553e71795a314e75a24a56607149d754d487"
-  integrity sha512-NWZdi/kxyjv/8EUGFupziGU38YyleugZRM4JXgY5XFH7FUmaFA33NZS2Bmq0HPazf7S3jJQQWsZ/jAK9jsrV3Q==
+"@openai/codex@0.174.0":
+  version "0.174.0"
+  resolved "https://registry.yarnpkg.com/@openai/codex/-/codex-0.174.0.tgz#3062d3048a5e9e2077782fca8cf9ca7721e17317"
+  integrity sha512-lPOTUPn9688OtXstkfYbllzTrvOjdQQO5n6Z9k6+H6R4G8Yn6ZIJULBlDoDCEmZkQkRhJB0eohT2i7PjjYjxTQ==
   optionalDependencies:
-    "@openai/codex-darwin-arm64" "npm:@openai/codex@0.162.1-darwin-arm64"
-    "@openai/codex-darwin-x64" "npm:@openai/codex@0.162.1-darwin-x64"
-    "@openai/codex-linux-arm64" "npm:@openai/codex@0.162.1-linux-arm64"
-    "@openai/codex-linux-x64" "npm:@openai/codex@0.162.1-linux-x64"
-    "@openai/codex-win32-arm64" "npm:@openai/codex@0.162.1-win32-arm64"
-    "@openai/codex-win32-x64" "npm:@openai/codex@0.162.1-win32-x64"
+    "@openai/codex-darwin-arm64" "npm:@openai/codex@0.174.0-darwin-arm64"
+    "@openai/codex-darwin-x64" "npm:@openai/codex@0.174.0-darwin-x64"
+    "@openai/codex-linux-arm64" "npm:@openai/codex@0.174.0-linux-arm64"
+    "@openai/codex-linux-x64" "npm:@openai/codex@0.174.0-linux-x64"
+    "@openai/codex-win32-arm64" "npm:@openai/codex@0.174.0-win32-arm64"
+    "@openai/codex-win32-x64" "npm:@openai/codex@0.174.0-win32-x64"
 
 "@peculiar/asn1-schema@^2.7.0":
   version "2.9.4"

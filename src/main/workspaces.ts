@@ -236,7 +236,7 @@ export class WorkspaceService {
     this.commit(model);
   }
 
-  createTab(workspaceId?: string, extra?: { cwd: string; worktree?: WorktreeMeta; title?: string }): string | null {
+  createTab(workspaceId?: string, extra?: { id?: string; cwd: string; worktree?: WorktreeMeta; title?: string }): string | null {
     const ws = workspaceId
       ? this.model.workspaces.find((w) => w.id === workspaceId)
       : activeWorkspace(this.model);
@@ -247,7 +247,7 @@ export class WorkspaceService {
     const active = this.model.tabs.find((t) => t.id === this.model.activeTabId);
     const provider = this.defaultNewTabProvider();
     const now = Date.now();
-    const { model, tab } = createTab(this.model, ws.id, now, randomUUID(), {
+    const { model, tab } = createTab(this.model, ws.id, now, extra?.id ?? randomUUID(), {
       provider,
       model: (provider === active?.provider ? active.model : undefined) || this.newTabModel(provider),
       policy: this.fixedNewTabPolicy() ?? active?.policy,

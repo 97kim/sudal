@@ -42,6 +42,7 @@ export const session: DeepPartial<typeof ko> = {
       dataPrefix: "{{name}}: Send plain base64 without the data: prefix.",
       badBase64: "{{name}}: The image data isn't valid base64.",
       tooLarge: "{{name}}: Each image can be at most {{max}} MB. ({{mb}} MB)",
+      totalTooLarge: "Images attached to one message must be at most {{max}} MiB in total.",
       badFormat: "The image attachment format is invalid.",
       tooMany: "You can attach at most {{max}} images. ({{requested}} requested)",
       defaultName: "Image {{n}}",

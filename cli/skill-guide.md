@@ -43,7 +43,7 @@ sudal tab new --provider codex --title "UI review" --prompt "Review this screens
 sudal tab send --tab "UI review" --text "Compare these screenshots" --attach "before.png" --attach "after.png" --wait
 ```
 
-- `--attach` is repeatable. Use PNG, JPEG, or WebP files, up to 4 per message and 6 MiB per image. Relative paths use the CLI's current directory.
+- `--attach` is repeatable. Use up to 4 PNG, JPEG, or WebP files per message. Codex accepts up to 24 MiB in total, and Claude accepts up to 6 MiB per image. Relative paths use the CLI's current directory.
 - To send only images, omit `--text` or `--prompt`. Antigravity and non-image files are currently unsupported by `--attach`.
 - For other local files, include an accessible path in the prompt and ask the agent to read it.
 

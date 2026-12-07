@@ -4,6 +4,7 @@
 
 import type { Msg } from "./i18n/msg";
 import type { Provider } from "./ipc";
+import type { ChatHistoryImage } from "./chat-image-source";
 
 export type SessionStatus = "idle" | "queued" | "running" | "waiting_permission" | "error";
 
@@ -49,7 +50,7 @@ export interface UserMessageEvent extends Base {
   type: "user_message";
   id: string;
   text: string;
-  images?: { dataUrl: string }[];
+  images?: ChatHistoryImage[];
 }
 
 export interface StatusEvent extends Base {

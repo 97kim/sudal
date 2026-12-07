@@ -46,13 +46,13 @@ let proc = null;
   if (!sent?.ok) log("전송 결과", JSON.stringify(sent).slice(0, 300));
   for (let i = 0; i < 30; i++) {
     await sleep(500);
-    if (await page.evaluate(() => document.querySelectorAll("img[src^='data:image/png']").length >= 4)) break;
+    if (await page.evaluate(() => [...document.querySelectorAll("img[src^='sudal-attachment:']")].filter(img => img.naturalWidth > 0).length >= 4)) break;
   }
   await sleep(800);
 
   const m = await page.evaluate(() => {
     // 작은 이미지는 중간 크기 이미지와 같은 줄에 놓인다 — 그래야 늘어나는지가 드러난다
-    const all = [...document.querySelectorAll("img[src^='data:image/png']")].slice(-4);
+    const all = [...document.querySelectorAll("img[src^='sudal-attachment:']")].slice(-4);
     const imgs = all.slice(2);
     const small = all[0]?.getBoundingClientRect();
     const sameRow = !!small && Math.abs(small.top - all[1].getBoundingClientRect().top) < 2;
@@ -79,7 +79,7 @@ let proc = null;
   res("B (넘치면 줄을 넘기고 가로 스크롤이 없다)", m.rows >= 2 && m.overflowing === 0, JSON.stringify({ rows: m.rows, overflowing: m.overflowing }));
   res("C (같은 줄의 작은 이미지는 늘어나지 않는다)", m.sameRow && !!m.small && m.small[0] === 18 && m.small[1] === 18, JSON.stringify({ small: m.small, sameRow: m.sameRow }));
 
-  await page.evaluate(() => [...document.querySelectorAll("img[src^='data:image/png']")].at(-1)?.scrollIntoView({ block: "center" }));
+  await page.evaluate(() => [...document.querySelectorAll("img[src^='sudal-attachment:']")].at(-1)?.scrollIntoView({ block: "center" }));
   await page.screenshot({ path: path.join(E2E, "shot-user-images.png") }).catch((e) => log("캡처 실패", e.message));
   log(results.filter(([, ok]) => !ok).length === 0 ? "ALL PASS" : "FAILED: " + results.filter(([, ok]) => !ok).map(([n]) => n).join(", "));
   if (results.some(([, ok]) => !ok)) process.exitCode = 1;
