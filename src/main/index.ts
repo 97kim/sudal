@@ -132,7 +132,7 @@ import {
   exportFileName,
 } from "@shared/transcript-search";
 import { PROVIDER_LABEL, SessionManager, summarizeToolInput } from "./session-manager";
-import { codexRateLimitFromAppServer, UsageScanner } from "./transcripts";
+import { codexRateLimitFromAppServer, UsageScanner, type CodexRateLimit } from "./transcripts";
 import { MobilePairing, parseTailscaleSelf, tailscaleAddresses } from "./mobile-access";
 import { MobileServer } from "./mobile-server";
 import { notificationOptions, notificationTarget } from "./notification-target";
@@ -278,7 +278,7 @@ async function codexRuntime(tabId?: string): Promise<CodexRuntime> {
   const cli = await cliDiscovery().find("codex");
   if (!cli.installed || !cli.path)
     throw new Error(cli.error || mt("main.error.codexCliMissing"));
-  return { codexPath: cli.path, env: await sdkEnv(tabId) };
+  return { codexPath: cli.path, env: await sdkEnv(tabId), onRateLimitsUpdated: applyLiveCodexRateLimits };
 }
 
 async function agyRuntime(tabId?: string): Promise<AgyRuntime> {
@@ -1633,18 +1633,45 @@ function refreshAgyQuota(force = false): Promise<void> {
   return agyQuotaRefresh.request(force);
 }
 
+function currentCodexRateLimit(fromTranscript: CodexRateLimit | null, fromServer: CodexRateLimit | undefined) {
+  return fromServer && (!fromTranscript || fromServer.observedAt >= fromTranscript.observedAt) ? fromServer : fromTranscript;
+}
+
+const codexLiveWindowRevision = { session: 0, weekly: 0 };
+let codexRateLimitRequest = 0;
+
+function sameRateLimitWindow(a: RateLimitWindowDto | null | undefined, b: RateLimitWindowDto | null) {
+  if (!a || !b) return !a && !b;
+  return a.usedPercent === b.usedPercent && a.windowMinutes === b.windowMinutes && a.resetsAt === b.resetsAt;
+}
+
+function applyLiveCodexRateLimits(params: unknown): void {
+  const next = codexRateLimitFromAppServer(params, Date.now());
+  if (!next) return;
+  const previous = currentCodexRateLimit(usage.getStatus().codexRateLimit, store.loadRateLimits().codex);
+  const retained = (window: RateLimitWindowDto | null | undefined) =>
+    window && (!window.resetsAt || window.resetsAt * 1000 > next.observedAt) ? window : null;
+  const merged = { ...next, session: next.session ?? retained(previous?.session), weekly: next.weekly ?? retained(previous?.weekly) };
+  const sessionChanged = !sameRateLimitWindow(previous?.session, merged.session);
+  const weeklyChanged = !sameRateLimitWindow(previous?.weekly, merged.weekly);
+  // The same account update can be reported by several live Codex tabs.
+  if (!sessionChanged && !weeklyChanged) return;
+  if (sessionChanged && next.session) codexLiveWindowRevision.session++;
+  if (weeklyChanged && next.weekly) codexLiveWindowRevision.weekly++;
+  store.saveRateLimit("codex", merged);
+  sendAll(IPC.usageChanged, "limits");
+}
+
 function usageStatus(): UsageStatusDto {
   const { codexRateLimit, ...scan } = usage.getStatus();
   const pricing = usage.getPricing();
-  // Codex 한도는 기록 파일(대화할 때)과 새로고침(app-server)에서 온다 — 더 최근에 본 것을 쓴다.
-  const fetched = store.loadRateLimits().codex ?? null;
-  const codex = fetched && (!codexRateLimit || fetched.observedAt > codexRateLimit.observedAt) ? fetched : codexRateLimit;
+  const saved = store.loadRateLimits();
   return {
     ...scan,
     rateLimits: {
-      claude: store.loadRateLimits().claude ?? null,
-      codex,
-      agy: store.loadRateLimits().agy ?? null,
+      claude: saved.claude ?? null,
+      codex: currentCodexRateLimit(codexRateLimit, saved.codex),
+      agy: saved.agy ?? null,
     },
     customPricing: pricing.custom,
     pricing: pricing.entries,
@@ -3531,12 +3558,27 @@ function registerIpc() {
       // Codex 는 기록 파일 값이 대화해야 갱신되므로 app-server 에 바로 묻는다. CLI 가 없으면 건너뛴다.
       (async () => {
         try {
+          const runtime = await codexRuntime();
+          const request = ++codexRateLimitRequest;
+          const requestedAt = Date.now();
+          const revision = { ...codexLiveWindowRevision };
           const limit = codexRateLimitFromAppServer(
-            await readCodexRateLimits(await codexRuntime(), app.getPath("home"), (l) => console.log(l)),
-            Date.now(),
+            await readCodexRateLimits(runtime, app.getPath("home"), (l) => console.log(l)),
+            requestedAt,
           );
-          if (limit) store.saveRateLimit("codex", limit);
-          else console.warn("[usage] Codex 한도 응답을 해석하지 못했습니다.");
+          if (!limit) console.warn("[usage] Codex 한도 응답을 해석하지 못했습니다.");
+          else if (request === codexRateLimitRequest) {
+            // Keep windows changed by live updates while the full refresh was in flight.
+            const saved = store.loadRateLimits().codex;
+            const keepSession = revision.session !== codexLiveWindowRevision.session;
+            const keepWeekly = revision.weekly !== codexLiveWindowRevision.weekly;
+            store.saveRateLimit("codex", saved && (keepSession || keepWeekly) ? {
+              ...limit,
+              session: keepSession ? saved.session : limit.session,
+              weekly: keepWeekly ? saved.weekly : limit.weekly,
+              observedAt: Math.max(requestedAt, saved.observedAt),
+            } : limit);
+          }
         } catch (e) {
           console.warn("[usage] Codex 한도 새로고침 실패:", e);
         }

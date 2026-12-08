@@ -130,7 +130,7 @@ const api: SudalApi = {
     setSettings: (patch: Partial<UsageSettingsDto>) =>
       ipcRenderer.invoke(IPC.usageSettingsSet, patch),
     onChanged: (listener) => {
-      const handler = () => listener();
+      const handler = (_event: IpcRendererEvent, kind: "limits" | null) => listener(kind);
       ipcRenderer.on(IPC.usageChanged, handler);
       return () => ipcRenderer.removeListener(IPC.usageChanged, handler);
     },

@@ -54,29 +54,35 @@ export function UsageView() {
     [period, provider, cwd],
   );
 
+  const loadStatus = useCallback(async () => {
+    setStatus(await window.sudal.usage.status());
+  }, []);
+
   const load = useCallback(async () => {
-    const [s, st, all, month, cfg] = await Promise.all([
+    const [s, all, month, cfg] = await Promise.all([
       window.sudal.usage.query(filter),
-      window.sudal.usage.status(),
       window.sudal.usage.query({ ...filter, cwd: null }),
       window.sudal.usage.query({
         ...periodRange("month", Date.now()),
         provider: "all",
       }),
       window.sudal.usage.getSettings(),
+      loadStatus(),
     ]);
     setSummary(s);
-    setStatus(st);
     setWsOptions(all.byWorkspace.map((w) => ({ cwd: w.cwd, name: w.name })));
     setMonthCost(month.totals.costUsd);
     setSettings(cfg);
     setBudgetInput(cfg.monthlyBudgetUsd ? String(cfg.monthlyBudgetUsd) : "");
-  }, [filter]);
+  }, [filter, loadStatus]);
 
   useEffect(() => {
     void load();
-    return window.sudal.usage.onChanged(() => void load());
-  }, [load]);
+    return window.sudal.usage.onChanged(kind => {
+      if (kind === "limits") void loadStatus();
+      else void load();
+    });
+  }, [load, loadStatus]);
 
   const saveBudget = async () => {
     const n = Number(budgetInput);

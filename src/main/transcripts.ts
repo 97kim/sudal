@@ -222,17 +222,19 @@ function splitCodexWindows(windows: (RateLimitWindowDto | null)[], observedAt: n
 }
 
 /**
- * app-server account/rateLimits/read 응답 → 한도. 기록 파일의 token_count 와 같은 창이 camelCase 로 온다.
+ * App Server rate limit responses and notifications use camelCase window fields.
  * 여러 한도 중 Codex 것(limitId "codex")을 쓰고, 없으면 예전 단일 값(rateLimits)을 쓴다.
  */
 export function codexRateLimitFromAppServer(resp: unknown, observedAt: number): CodexRateLimit | null {
   const r = resp as { rateLimits?: unknown; rateLimitsByLimitId?: Record<string, unknown> | null } | null | undefined;
   const snap = (r?.rateLimitsByLimitId?.codex ?? r?.rateLimits) as Record<string, unknown> | null | undefined;
-  if (!snap) return null;
+  if (!snap || (typeof snap.limitId === "string" && snap.limitId !== "codex")) return null;
   const win = (raw: unknown): RateLimitWindowDto | null => {
     const w = raw as Record<string, unknown> | null | undefined;
-    if (!w || typeof w.usedPercent !== "number") return null;
-    return { usedPercent: w.usedPercent, windowMinutes: num(w.windowDurationMins), resetsAt: num(w.resetsAt) };
+    if (!w || typeof w.usedPercent !== "number" || !Number.isFinite(w.usedPercent)) return null;
+    const windowMinutes = num(w.windowDurationMins);
+    if (windowMinutes <= 0) return null;
+    return { usedPercent: w.usedPercent, windowMinutes, resetsAt: num(w.resetsAt) };
   };
   return splitCodexWindows([win(snap.primary), win(snap.secondary)], observedAt);
 }

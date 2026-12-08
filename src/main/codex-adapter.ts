@@ -29,6 +29,7 @@ type ThreadOptions = import("@openai/codex-sdk").ThreadOptions;
 export interface CodexRuntime {
   codexPath: string;
   env: Record<string, string>;
+  onRateLimitsUpdated?(params: unknown): void;
 }
 
 export interface CodexTurnRequest {
@@ -291,6 +292,10 @@ async function openSessionNow(runtime: CodexRuntime, key: string, cwd: string, l
 
 function handleNotification(s: LiveCodex, method: string, params: Record<string, unknown>) {
   if (s.dead) return;
+  if (method === "account/rateLimits/updated") {
+    s.runtime.onRateLimitsUpdated?.(params);
+    return;
+  }
   if (params.threadId === s.threadId && (method === "thread/goal/updated" || method === "thread/goal/cleared")) {
     const nextGoal = method === "thread/goal/cleared" ? null : params.goal as CodexGoal;
     if (s.goal?.status !== nextGoal?.status || s.goal?.objective !== nextGoal?.objective)
