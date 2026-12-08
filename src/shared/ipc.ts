@@ -465,7 +465,7 @@ export interface RateLimitWindowDto {
   resetsAt: number;
 }
 
-/** provider 별 구독 한도. Claude 는 턴 중 rate_limit_event, Codex 는 트랜스크립트의 rate_limits 에서 온다. */
+/** Provider subscription limits, from runtime events or saved observations. */
 export interface ProviderRateLimitDto {
   session: RateLimitWindowDto | null;
   weekly: RateLimitWindowDto | null;
@@ -534,7 +534,7 @@ export interface UsageApi {
   exportCsv(filter: UsageFilter): Promise<string | null>;
   getSettings(): Promise<UsageSettingsDto>;
   setSettings(patch: Partial<UsageSettingsDto>): Promise<UsageSettingsDto>;
-  onChanged(listener: () => void): () => void;
+  onChanged(listener: (kind: "limits" | null) => void): () => void;
 }
 
 /** 사용자 응답이 필요한 세션: 권한 대기 / 안 보는 사이 끝난 턴(완료·오류). */

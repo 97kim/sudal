@@ -142,13 +142,17 @@ export class Store {
 
   // ===== 구독 한도 관측값 (rate-limits.json) — 앱 재시작 후에도 마지막 값을 보여 주기 위해 =====
 
+  private rateLimits?: Record<string, ProviderRateLimitDto>;
+
   loadRateLimits(): Record<string, ProviderRateLimitDto> {
+    if (this.rateLimits) return this.rateLimits;
     try {
       const raw = JSON.parse(fs.readFileSync(path.join(this.dir, "rate-limits.json"), "utf8"));
-      return raw && typeof raw === "object" ? (raw as Record<string, ProviderRateLimitDto>) : {};
+      this.rateLimits = raw && typeof raw === "object" ? (raw as Record<string, ProviderRateLimitDto>) : {};
     } catch {
-      return {};
+      this.rateLimits = {};
     }
+    return this.rateLimits;
   }
 
   saveRateLimit(provider: string, limit: ProviderRateLimitDto): void {
@@ -156,6 +160,7 @@ export class Store {
     try {
       fs.mkdirSync(this.dir, { recursive: true });
       fs.writeFileSync(path.join(this.dir, "rate-limits.json"), JSON.stringify(all, null, 2), "utf8");
+      this.rateLimits = all;
     } catch (e) {
       console.error("[store] rate-limits 저장 실패:", e);
     }

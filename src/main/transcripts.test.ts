@@ -195,6 +195,9 @@ test("codexRateLimitFromAppServer: app-server 한도 응답을 창 길이로 세
   const old = codexRateLimitFromAppServer({ rateLimits: { primary: { usedPercent: 5, windowDurationMins: 10080, resetsAt: null }, secondary: null }, rateLimitsByLimitId: null }, 1);
   assert.deepEqual([old?.session, old?.weekly?.usedPercent, old?.weekly?.resetsAt], [null, 5, 0]);
   assert.equal(codexRateLimitFromAppServer({ rateLimits: { primary: null, secondary: null } }, 1), null);
+  assert.equal(codexRateLimitFromAppServer({ rateLimits: { ...snap(12, 34), limitId: "codex_other" } }, 1), null);
+  assert.equal(codexRateLimitFromAppServer({ rateLimits: { primary: { usedPercent: NaN, windowDurationMins: 300 } } }, 1), null);
+  assert.equal(codexRateLimitFromAppServer({ rateLimits: { primary: { usedPercent: 12, windowDurationMins: null } } }, 1), null);
   assert.equal(codexRateLimitFromAppServer(null, 1), null);
 });
 

@@ -19,7 +19,10 @@ let n = 0;
 readline.createInterface({input:process.stdin}).on('line', line => {
   const msg = JSON.parse(line);
   if (msg.id === undefined) return;
-  if (msg.method === 'thread/start') return send({id:msg.id,result:{thread:{id:'parent'},model:'fixture'}});
+  if (msg.method === 'thread/start') {
+    notify('account/rateLimits/updated',{rateLimits:{limitId:'codex',primary:{usedPercent:10}}});
+    return send({id:msg.id,result:{thread:{id:'parent'},model:'fixture'}});
+  }
   if (msg.method !== 'turn/start') return send({id:msg.id,result:{}});
   if (msg.params.threadId !== 'parent') return send({id:msg.id,error:{message:'child replaced parent'}});
   const turnId = 'turn-' + (++n);
@@ -38,6 +41,7 @@ readline.createInterface({input:process.stdin}).on('line', line => {
   }
   notify('turn/completed',{threadId:'parent',turn:{id:turnId,status:'completed'}});
   if (n === 1) setTimeout(() => {
+    notify('account/rateLimits/updated',{rateLimits:{limitId:'codex',primary:{usedPercent:20}}});
     notify('item/started',{threadId:'child',turnId:'child-turn',item:{type:'commandExecution',id:'cmd',command:'echo fixture'}});
     notify('item/completed',{threadId:'child',turnId:'child-turn',item:{type:'agentMessage',id:'reply',text:'검토 완료'}});
     notify('turn/completed',{threadId:'child',turn:{id:'child-turn',status:'completed'}});
@@ -52,6 +56,7 @@ readline.createInterface({input:process.stdin}).on('line', line => {
   }
   const events: ChatEvent[] = [];
   const ambient: ChatEvent[] = [];
+  const limits: unknown[] = [];
   const jobSnapshots: BackgroundJobDto[][] = [];
   const offJobs = onCodexBackgroundJobsChanged(() => {
     const jobs = currentCodexBackgroundJobs();
@@ -69,9 +74,10 @@ readline.createInterface({input:process.stdin}).on('line', line => {
   };
   setCodexSessionIdleMs(50);
   try {
-    const runtime = { codexPath, env: { ...process.env } as Record<string, string> };
+    const runtime = { codexPath, env: { ...process.env } as Record<string, string>, onRateLimitsUpdated: (params: unknown) => limits.push(params) };
     await runCodexTurn(runtime, request);
     await finished;
+    assert.deepEqual(limits, [10, 20].map(usedPercent => ({ rateLimits: { limitId: "codex", primary: { usedPercent } } })));
     const runningJobs = jobSnapshots.find((jobs) => jobs.length === 2);
     assert.equal(runningJobs?.length, 2, "여러 에이전트를 합치고 중복 알림은 중복 작업으로 표시하지 않는다");
     assert.equal(runningJobs?.[0].sessionId, "parent", "부모 대화 입력창 위에 표시한다");
