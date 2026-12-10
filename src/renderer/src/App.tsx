@@ -18,8 +18,8 @@ import { isBrowserTab } from "./editor-tabs";
 import { forgetEditorTabs, getEditorTabs, getLastPane, openBrowserTab, openEditorFile, pruneEditorTabs, reopenClosedEditorTab, setEditorMaximized } from "./editor-tabs";
 import { clearComposerDraft, pruneComposerDrafts } from "./composer-draft";
 import { pruneTerminalState } from "./terminal-panes";
-import { closePane, loadSplit, openSplit, pruneSplit, saveSplit, syncActive, type SplitState } from "./split-view";
-import { PaneFocusContext, PaneSplitContext } from "./pane-focus";
+import { adjacentChatPane, canOpenSplit, CHAT_PANE_NAMES, clampSplitRatio, loadSplit, openSplit, pruneSplit, saveSplit, syncActive, type SplitState } from "./split-view";
+import { isChatPaneMoveShortcut, PaneFocusContext, PaneSplitContext } from "./pane-focus";
 import { nextAttentionTab } from "@shared/attention-nav";
 import { useWorkspaces } from "./hooks/useWorkspaces";
 import { ChatView } from "./views/ChatView";
@@ -27,6 +27,11 @@ import { SettingsView, type SettingsSection } from "./views/SettingsView";
 import { UsageView } from "./views/UsageView";
 import { startDrag } from "./drag";
 import { IS_MAC, isMod } from "./platform";
+
+interface PaneActivation {
+  tabId: string;
+  superseded: Set<string>;
+}
 
 export function App({ initialComposerPredictions = false }: { initialComposerPredictions?: boolean }) {
   const { t } = useTranslation();
@@ -71,50 +76,91 @@ export function App({ initialComposerPredictions = false }: { initialComposerPre
     : null;
 
   // ===== 채팅 화면 분할 =====
-  // 좌우 두 칸에 각각 다른 탭. 활성 탭 = 포커스된 칸의 탭. 규칙은 split-view.ts 에 모여 있다.
-  const [split, setSplit] = useState<SplitState | null>(null);
+  // undefined 동안에는 앱에서 탭 목록을 받기 전이므로 저장했던 배치를 건드리지 않는다.
+  const [savedSplit, setSplit] = useState<SplitState | null | undefined>(undefined);
+  const split = savedSplit ?? null;
+  const paneCount = split?.tabs.length ?? 1;
   const [splitRatio, setSplitRatio] = useState(50);
-  const splitLoaded = useRef(false);
+  const [rowRatio, setRowRatio] = useState(50);
   const splitArea = useRef<HTMLDivElement>(null);
+  const lastActiveTab = useRef(model.activeTabId);
+  const pendingPaneActivation = useRef<PaneActivation | null>(null);
+  const [acknowledgedPaneActivation, setAcknowledgedPaneActivation] = useState<PaneActivation | null>(null);
+  const requestPaneActivation = useCallback((tabId: string) => {
+    const pending = pendingPaneActivation.current;
+    if (pending?.tabId === tabId || (!pending && model.activeTabId === tabId)) return;
+    const request = { tabId, superseded: new Set(pending?.superseded) };
+    if (pending) request.superseded.add(pending.tabId);
+    pendingPaneActivation.current = request;
+    void api.activateTab(tabId).then(() => {
+      if (pendingPaneActivation.current === request) setAcknowledgedPaneActivation(request);
+    }, (error) => {
+      if (pendingPaneActivation.current === request) {
+        pendingPaneActivation.current = null;
+        setAcknowledgedPaneActivation(request);
+      }
+      console.error(error);
+    });
+  }, [api, model.activeTabId]);
+  const focusVisiblePane = useCallback((tabId: string) => {
+    setSplit((current) => current?.tabs.includes(tabId) ? syncActive(current, tabId) : current);
+    requestPaneActivation(tabId);
+  }, [requestPaneActivation]);
   /**
    * 분할을 푼 직후 남길 탭. 활성화는 main 을 거쳐 비동기로 돌아오므로, 그동안 활성 탭(빠진 칸)을 그리면
    * 남을 칸이 사라졌다 다시 마운트된다(입력 중이던 글·스크롤이 날아간다). 모델이 따라오면 비운다.
    */
   const [solo, setSolo] = useState<string | null>(null);
   useEffect(() => {
-    if (solo && (model.activeTabId === solo || !model.openTabIds.includes(solo))) setSolo(null);
-  }, [solo, model.activeTabId, model.openTabIds]);
-  useEffect(() => {
-    if (splitLoaded.current || model.tabs.length === 0) return; // 모델을 받기 전(빈 모델)에 판단하면 저장된 분할을 버린다
+    if (savedSplit !== undefined || model.tabs.length === 0) return;
     const r = loadSplit(model.openTabIds, model.activeTabId);
-    splitLoaded.current = true;
     setSplit(r.state);
     setSplitRatio(r.ratio);
-  }, [model.tabs.length, model.openTabIds, model.activeTabId]);
+    setRowRatio(r.rowRatio);
+    if (r.state && !r.state.tabs.includes(model.activeTabId ?? "")) requestPaneActivation(r.state.focusedId);
+  }, [savedSplit, model.tabs.length, model.openTabIds, model.activeTabId, requestPaneActivation]);
+  const applyPrunedSplit = useCallback((state: SplitState | null, keep?: string) => {
+    setSplit(state);
+    if (keep && (keep !== model.activeTabId || pendingPaneActivation.current)) {
+      if (!state) setSolo(keep);
+      requestPaneActivation(keep);
+    }
+  }, [requestPaneActivation, model.activeTabId]);
   useEffect(() => {
-    if (!splitLoaded.current) return;
-    // 닫기·삭제를 먼저 본다 — 탭을 닫으면 모델이 이웃 탭을 활성화하는데, 그걸 칸 교체로 받으면 남은 칸 대신 제3의 탭이 들어온다.
+    const activeChanged = lastActiveTab.current !== model.activeTabId;
+    lastActiveTab.current = model.activeTabId;
+    const pending = pendingPaneActivation.current;
+    const activeId = model.activeTabId;
+    if (pending && (!model.openTabIds.includes(pending.tabId) ||
+        (activeId === pending.tabId && acknowledgedPaneActivation === pending))) {
+      pendingPaneActivation.current = null;
+    }
+    if (!split) return;
+    // 탭 닫기로 앱이 고른 이웃 탭이 남아 있는 분할 칸을 덮어쓰지 않게 한다.
     const pruned = pruneSplit(split, model.openTabIds);
-    if (!pruned.state) {
-      if (split) {
-        setSplit(null);
-        if (pruned.keep && pruned.keep !== model.activeTabId) {
-          setSolo(pruned.keep);
-          void api.activateTab(pruned.keep);
-        }
-      }
+    if (pruned.state !== split) {
+      applyPrunedSplit(pruned.state, pruned.keep);
       return;
     }
-    const next = syncActive(pruned.state, model.activeTabId);
+    if (!activeChanged || !activeId) return;
+    // 나중 요청이 정한 칸을 먼저 보낸 활성화 결과로 교체하지 않는다.
+    const latest = pendingPaneActivation.current;
+    if (latest && (latest.tabId === activeId || latest.superseded.has(activeId))) return;
+    pendingPaneActivation.current = null;
+    const next = syncActive(split, activeId);
     if (next !== split) setSplit(next);
-  }, [split, model.openTabIds, model.activeTabId, api]);
+  }, [split, model.openTabIds, model.activeTabId, acknowledgedPaneActivation, applyPrunedSplit]);
   useEffect(() => {
-    if (splitLoaded.current) saveSplit(split, splitRatio);
-  }, [split, splitRatio]);
-  // main 이 "보고 있는 탭" 을 알게 한다 — 분할이면 둘 다(완료·오류 표시와 완료 알림이 이걸로 판단한다).
+    if (solo && (!model.openTabIds.includes(solo) ||
+        (model.activeTabId === solo && !pendingPaneActivation.current))) setSolo(null);
+  }, [solo, model.activeTabId, model.openTabIds, acknowledgedPaneActivation]);
+  useEffect(() => {
+    if (savedSplit !== undefined) saveSplit(savedSplit, splitRatio, rowRatio);
+  }, [savedSplit, splitRatio, rowRatio]);
+  // 표시된 모든 탭을 main에 알려 완료 표시와 알림에 반영한다.
   useEffect(() => {
     const single = solo ?? model.activeTabId;
-    const ids = view !== "chat" ? [] : split ? [split.left, split.right] : single ? [single] : [];
+    const ids = view !== "chat" ? [] : split ? split.tabs : single ? [single] : [];
     api.setVisibleTabs(ids);
   }, [view, split, solo, model.activeTabId, api]);
   // 키보드로 칸을 바꾸면(⌃Tab, ⌘1~9, 응답 필요 이동) DOM 포커스는 이전 칸에 남는다. 거기가 승인 창의 "허용" 버튼이면
@@ -126,36 +172,33 @@ export function App({ initialComposerPredictions = false }: { initialComposerPre
     if (pane && pane.getAttribute("data-focused") !== "true") el?.blur();
   }, [split]);
   const openSplitTab = (tabId: string) => {
-    const next = openSplit(split, model.activeTabId, tabId);
-    if (!next) return;
+    const next = openSplit(split, split?.focusedId ?? solo ?? model.activeTabId, tabId);
+    if (!next || next === split) return;
     setView("chat");
     setSplit(next);
-    if (model.activeTabId !== tabId) void api.activateTab(tabId);
+    requestPaneActivation(tabId);
   };
-  const unsplitPane = (pane: 0 | 1) => {
+  const unsplitPane = (id: string) => {
     if (!split) return;
-    const keep = closePane(split, pane);
-    setSplit(null);
-    if (model.activeTabId !== keep) {
-      setSolo(keep);
-      void api.activateTab(keep);
-    }
+    const { state, keep } = pruneSplit(split, model.openTabIds.filter((openId) => openId !== id));
+    applyPrunedSplit(state, keep);
   };
-  // ⌘⌥← / ⌘⌥→: 왼쪽·오른쪽 칸으로(터미널 분할과 같은 손놀림). 그 칸 입력창에 포커스를 주면 onFocusCapture 가 칸을 활성화한다.
+  // ⌘⌥방향키: 해당 칸의 입력창에 포커스를 주면 onFocusCapture가 칸을 활성화한다.
   // 입력창·에디터는 자기 keydown 에서 전파를 막을 수 있어 캡처로 받는다. 터미널은 자기 칸 이동이 먼저라 버블에서,
   // 터미널이 옮겼으면(defaultPrevented) 받지 않는다.
   useEffect(() => {
     if (!split || view !== "chat") return;
     const move = (e: KeyboardEvent) => {
-      if (!isMod(e) || !e.altKey || e.shiftKey || (IS_MAC ? e.ctrlKey : e.metaKey)) return;
-      if (e.code !== "ArrowLeft" && e.code !== "ArrowRight") return;
+      if (!isChatPaneMoveShortcut(e)) return;
+      const requested = split.tabs.indexOf(pendingPaneActivation.current?.tabId ?? "");
+      const from = requested >= 0 ? requested : split.tabs.indexOf(split.focusedId);
+      const pane = adjacentChatPane(from, split.tabs.length, e.code);
+      if (pane === undefined) return;
       e.preventDefault();
       if (hasModalDialog()) return;
-      const pane: 0 | 1 = e.code === "ArrowLeft" ? 0 : 1;
-      if (split.focused === pane) return;
-      const input = document.querySelector<HTMLTextAreaElement>(`[data-chat-pane='${pane === 0 ? "left" : "right"}'] [data-composer] textarea`);
+      focusVisiblePane(split.tabs[pane]);
+      const input = splitArea.current?.querySelector<HTMLTextAreaElement>(`[data-chat-pane='${CHAT_PANE_NAMES[pane]}'] [data-composer] textarea`);
       input?.focus();
-      if (document.activeElement !== input) void api.activateTab(pane === 0 ? split.left : split.right);
     };
     const inTerminal = (e: KeyboardEvent) => e.target instanceof Element && !!e.target.closest(".xterm");
     const onCapture = (e: KeyboardEvent) => {
@@ -170,16 +213,18 @@ export function App({ initialComposerPredictions = false }: { initialComposerPre
       window.removeEventListener("keydown", onCapture, true);
       window.removeEventListener("keydown", onBubble);
     };
-  }, [split, view, api]);
-  const onSplitDrag = (e: React.MouseEvent) => {
+  }, [split, view, focusVisiblePane]);
+  const onSplitDrag = (e: React.MouseEvent, axis: "width" | "height") => {
     e.preventDefault();
     const area = splitArea.current;
     if (!area) return;
-    const move = (ev: MouseEvent) => {
-      const r = area.getBoundingClientRect();
-      setSplitRatio(Math.min(80, Math.max(20, ((ev.clientX - r.left) / r.width) * 100)));
-    };
-    startDrag(move);
+    const horizontal = axis === "width";
+    const setRatio = horizontal ? setSplitRatio : setRowRatio;
+    startDrag((ev) => {
+      const rect = area.getBoundingClientRect();
+      const position = horizontal ? ev.clientX - rect.left : ev.clientY - rect.top;
+      setRatio(clampSplitRatio((position / rect[axis]) * 100));
+    }, horizontal ? "col-resize" : "row-resize");
   };
 
   const newTab = useCallback(async () => {
@@ -427,6 +472,7 @@ export function App({ initialComposerPredictions = false }: { initialComposerPre
         onNewWorktreeIn={(wsId) => void newWorktreeIn(wsId)}
         onExportTab={(id) => void window.sudal.chat.exportMarkdown(id)}
         onSplitTab={openSplitTab}
+        splitView={split}
       />
 
       <main className="flex min-w-0 flex-1 flex-col">
@@ -434,10 +480,19 @@ export function App({ initialComposerPredictions = false }: { initialComposerPre
           <>
             <div className="min-h-0 flex-1">
               {activeTab && activeWs ? (
-                <div ref={splitArea} className="flex h-full min-h-0" data-chat-split={split ? "on" : "off"}>
-                  {/* 칸들은 같은 부모 아래 탭 id 로 key 를 준 형제로, DOM 순서는 id 순으로 고정하고 좌우는 CSS order 로만 바꾼다 —
-                      자리를 옮기면 인앱 브라우저(webview)가 페이지를 다시 읽고, 부모가 바뀌면 ChatView 가 다시 마운트된다. */}
-                  {(split ? [split.left, split.right] : [solo ?? activeTab.id])
+                <div
+                  ref={splitArea}
+                  className="grid h-full min-h-0"
+                  style={{
+                    gridTemplateColumns: split ? `minmax(0, ${splitRatio}fr) 4px minmax(0, ${100 - splitRatio}fr)` : "minmax(0, 1fr)",
+                    gridTemplateRows: paneCount > 2
+                      ? `minmax(min(200px, 33%), ${rowRatio}fr) 4px minmax(min(200px, 33%), ${100 - rowRatio}fr)`
+                      : "minmax(0, 1fr)",
+                  }}
+                  data-chat-split={split ? "on" : "off"}
+                >
+                  {/* 위치만 바뀐 탭의 ChatView, 스크롤, webview를 유지하려고 같은 부모 아래 DOM 순서를 고정한다. */}
+                  {(split?.tabs ?? [solo ?? activeTab.id])
                     .slice()
                     .sort()
                     .map((id) => {
@@ -445,24 +500,25 @@ export function App({ initialComposerPredictions = false }: { initialComposerPre
                       const w = t ? model.workspaces.find((x) => x.id === t.workspaceId) : null;
                       if (!t || !w) return null;
                       const subagentRef = subagentTabs.find(ref => subagentTabId(ref) === t.id);
-                      const pane: 0 | 1 = split && id === split.right ? 1 : 0;
-                      const focused = !split || split.focused === pane;
-                      const activateThis = () => {
-                        if (model.activeTabId !== id) void api.activateTab(id);
+                      const pane = split?.tabs.indexOf(id) ?? 0;
+                      const focused = !split || split.focusedId === id;
+                      const activateThis = (event: React.SyntheticEvent) => {
+                        if (event.target instanceof Element && event.target.closest("[data-unsplit]")) return;
+                        focusVisiblePane(id);
                       };
                       return (
                         <div
                           key={id}
-                          className={`relative flex min-h-0 min-w-0 flex-col ${split && pane === 1 ? "flex-1" : split ? "" : "flex-1"}`}
-                          style={{ order: pane * 2, ...(split && pane === 0 ? { width: `${splitRatio}%`, flexShrink: 0 } : {}) }}
+                          className="relative flex min-h-0 min-w-0 flex-col overflow-hidden"
+                          style={{ gridColumn: pane % 2 === 0 ? 1 : 3, gridRow: pane >= 2 ? 3 : paneCount === 3 && pane === 1 ? "1 / -1" : 1 }}
                           onMouseDownCapture={split ? activateThis : undefined}
                           onFocusCapture={split ? activateThis : undefined}
-                          data-chat-pane={pane === 0 ? "left" : "right"}
+                          data-chat-pane={CHAT_PANE_NAMES[pane]}
                           data-focused={focused ? "true" : "false"}
                         >
                           {split && focused && <div className="pointer-events-none absolute inset-x-0 top-0 z-20 h-0.5 bg-accent/60" />}
                           <PaneFocusContext.Provider value={focused}>
-                          <PaneSplitContext.Provider value={!!split}>
+                          <PaneSplitContext.Provider value={split ? { index: pane, count: paneCount } : null}>
                           {subagentRef ? <SubagentHistory
                             tab={t}
                             reference={subagentRef}
@@ -474,7 +530,8 @@ export function App({ initialComposerPredictions = false }: { initialComposerPre
                             onNewTab={() => void newTab()}
                             onParent={tid => void openTab(tid)}
                             onSplitParent={openSplitTab}
-                            onUnsplit={split ? () => unsplitPane(pane) : undefined}
+                            canSplitParent={!split || canOpenSplit(split.tabs, subagentRef.parentTabId)}
+                            onUnsplit={split ? () => unsplitPane(id) : undefined}
                           /> : <ChatView
                             tab={t}
                             workspace={w}
@@ -483,7 +540,7 @@ export function App({ initialComposerPredictions = false }: { initialComposerPre
                             focused={focused}
                             composerPredictions={composerPredictions}
                             showTabStrip={!split || pane === 0}
-                            onUnsplit={split ? () => unsplitPane(pane) : undefined}
+                            onUnsplit={split ? () => unsplitPane(id) : undefined}
                             onActivateTab={(tid) => void api.activateTab(tid)}
                             onCloseTab={(tid) => void closeTab(tid)}
                             onNewTab={() => void newTab()}
@@ -505,12 +562,22 @@ export function App({ initialComposerPredictions = false }: { initialComposerPre
                     })}
                   {split && (
                     <div
-                      onMouseDown={onSplitDrag}
+                      onMouseDown={(e) => onSplitDrag(e, "width")}
                       onDoubleClick={() => setSplitRatio(50)}
-                      className="w-1 shrink-0 cursor-col-resize bg-line/60 hover:bg-accent/40"
-                      style={{ order: 1 }}
+                      className="z-10 cursor-col-resize bg-line/60 hover:bg-accent/40"
+                      style={{ gridColumn: 2, gridRow: "1 / -1" }}
                       title={t("nav.empty.resizeHint")}
                       data-chat-split-resizer
+                    />
+                  )}
+                  {paneCount > 2 && (
+                    <div
+                      onMouseDown={(e) => onSplitDrag(e, "height")}
+                      onDoubleClick={() => setRowRatio(50)}
+                      className="cursor-row-resize bg-line/60 hover:bg-accent/40"
+                      style={{ gridColumn: paneCount === 3 ? 1 : "1 / -1", gridRow: 2 }}
+                      title={t("nav.empty.resizeHeightHint")}
+                      data-chat-row-resizer
                     />
                   )}
                 </div>

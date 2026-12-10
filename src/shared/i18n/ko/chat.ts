@@ -190,7 +190,7 @@ export const chat = {
       already: "이미 터미널의 CLI에 연결되어 있습니다",
       waitIdle: "현재 작업이 끝난 뒤 사용할 수 있습니다",
     },
-    unsplit: "분할 해제 (이 칸을 빼고 옆 칸만 봅니다. 탭은 열려 있습니다)",
+    unsplit: "분할 화면에서 이 칸 빼기 (탭은 열려 있습니다)",
     resizeHint: "끌어서 넓이 조절 · 두 번 누르면 반반",
   },
   concurrent: {

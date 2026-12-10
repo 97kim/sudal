@@ -14,10 +14,10 @@ import { Icon } from './Icon';
 import { LocateFileContext, OpenFileContext, type LocateFile, type OpenFile } from './FileViewer';
 import { openEditorFile } from '../editor-tabs';
 
-export function SubagentHistory({ tab, reference, source, ws, showTabStrip, onActivateTab, onCloseTab, onNewTab, onParent, onSplitParent, onUnsplit }: {
+export function SubagentHistory({ tab, reference, source, ws, showTabStrip, onActivateTab, onCloseTab, onNewTab, onParent, onSplitParent, canSplitParent, onUnsplit }: {
   tab: TabMeta; reference: SubagentTabRef; source: WorkspaceStateDto; ws: WorkspaceStateDto; showTabStrip: boolean;
   onActivateTab: (id: string) => void; onCloseTab: (id: string) => void; onNewTab: () => void;
-  onParent: (id: string) => void; onSplitParent: (id: string) => void; onUnsplit?: () => void;
+  onParent: (id: string) => void; onSplitParent: (id: string) => void; canSplitParent: boolean; onUnsplit?: () => void;
 }) {
   const { t } = useTranslation();
   const { parentTabId, agentId } = reference;
@@ -88,8 +88,8 @@ export function SubagentHistory({ tab, reference, source, ws, showTabStrip, onAc
       <ProviderLogo provider={tab.provider} size={24}/>
       <div className="min-w-0 flex-1"><h2 className="truncate text-sm font-semibold">{tab.title}</h2><p className="mt-0.5 hidden min-w-0 items-center gap-1 text-xs text-muted @min-[300px]/subagent:flex"><Icon name="lock" size={10}/><span className="truncate">{t('nav.subagentHistory.readOnly')}</span>{!terminal && <span className="ml-1 shrink-0 text-accent" data-subagent-live>{t('nav.subagentHistory.live')}</span>}</p></div>
       <button type="button" onClick={() => onParent(parentTabId)} aria-label={t('nav.subagentHistory.parent')} title={t('nav.subagentHistory.parent')} className="no-drag flex shrink-0 items-center gap-1 rounded-md border border-line px-2 py-1.5 text-xs text-muted hover:bg-panel-2 hover:text-fg" data-subagent-parent><Icon name="chevronLeft" size={12}/><span className="hidden @min-[360px]/subagent:inline">{t('nav.subagentHistory.parent')}</span></button>
-      <button type="button" disabled={!source.model.openTabIds.includes(parentTabId)} onClick={() => onSplitParent(parentTabId)} title={t('nav.subagentHistory.compare')} aria-label={t('nav.subagentHistory.compare')} className="no-drag rounded-md p-1.5 text-muted hover:bg-panel-2 hover:text-fg disabled:opacity-40" data-subagent-compare><Icon name="splitRow" size={15}/></button>
-      {onUnsplit && <button type="button" onClick={onUnsplit} aria-label={t('chat.header.unsplit')} title={t('chat.header.unsplit')} className="no-drag rounded-md p-1.5 text-muted hover:bg-panel-2 hover:text-fg"><Icon name="minimize" size={15}/></button>}
+      <button type="button" disabled={!canSplitParent || !source.model.openTabIds.includes(parentTabId)} onClick={() => onSplitParent(parentTabId)} title={t('nav.subagentHistory.compare')} aria-label={t('nav.subagentHistory.compare')} className="no-drag rounded-md p-1.5 text-muted hover:bg-panel-2 hover:text-fg disabled:opacity-40" data-subagent-compare><Icon name="splitRow" size={15}/></button>
+      {onUnsplit && <button type="button" onClick={onUnsplit} aria-label={t('chat.header.unsplit')} title={t('chat.header.unsplit')} className="no-drag rounded-md p-1.5 text-muted hover:bg-panel-2 hover:text-fg" data-unsplit><Icon name="minimize" size={15}/></button>}
       <button type="button" disabled={busy || !agent} onClick={() => void load()} title={t('nav.subagentHistory.refresh')} aria-label={t('nav.subagentHistory.refresh')} className="no-drag rounded-md p-1.5 text-muted hover:bg-panel-2 hover:text-fg disabled:opacity-40"><Icon name="refresh" size={15}/></button>
     </header>
     {showTabStrip && <TabBar ws={ws} onActivate={onActivateTab} onClose={onCloseTab} onNew={onNewTab}/>}

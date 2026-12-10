@@ -14,6 +14,7 @@ import {
 import { moveNextTo, neighborOf } from "@shared/reorder";
 import { Icon } from "./Icon";
 import { isMod, scApp } from "../platform";
+import { canOpenSplit, type SplitState } from "../split-view";
 import { EMPTY_SELECTION, pruneSelection, rangeSelection, toggleSelection, type TabSelection } from "@shared/sidebar-select";
 import { ProviderLogo } from "./ProviderLogo";
 import { Logo } from "./Logo";
@@ -68,6 +69,7 @@ export function Sidebar({
   onSearch,
   onExportTab,
   onSplitTab,
+  splitView,
   onJumpAttention,
   creatingWorktrees,
   onNewWorktreeIn,
@@ -94,6 +96,7 @@ export function Sidebar({
   onExportTab: (tabId: string) => void;
   /** 채팅 화면을 좌우로 나눠 이 탭을 오른쪽 칸에 연다. */
   onSplitTab: (tabId: string) => void;
+  splitView: SplitState | null;
   onNewTabIn: (workspaceId: string) => void;
   creatingWorktrees: ReadonlySet<string>;
   /** 격리 세션: 브랜치 + git worktree 를 만들어 그 경로에서 새 세션을 연다. */
@@ -896,9 +899,10 @@ export function Sidebar({
           )}
           {menuTab && (
             <>
-              {menuTab.open && menuTab.id !== model.activeTabId && (
+              {menuTab.open && menuTab.id !== (splitView?.focusedId ?? model.activeTabId) && (
                 <MenuItem
-                  label={t("nav.sidebar.menu.openSplit")}
+                  label={splitView ? t("nav.sidebar.menu.addToSplit") : t("nav.sidebar.menu.openSplit")}
+                  disabled={!!splitView && !canOpenSplit(splitView.tabs, menuTab.id)}
                   onPick={() => {
                     setMenu(null);
                     onSplitTab(menuTab.id);

@@ -229,7 +229,7 @@ export const chat: DeepPartial<typeof ko> = {
       already: "Already connected to the CLI in the terminal",
       waitIdle: "Available after the current task finishes",
     },
-    unsplit: "Unsplit (remove this pane and keep only the other. The tab stays open)",
+    unsplit: "Remove this pane from the split view (the tab stays open)",
     resizeHint: "Drag to resize · double-click to split evenly",
   },
   concurrent: {

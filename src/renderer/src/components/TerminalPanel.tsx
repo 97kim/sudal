@@ -25,7 +25,8 @@ import { canDeliver, forgetTerminalGate, noteDelivered, onTerminalRun, peekTermi
 import { linkTargetFor, setLinkOpenMode } from "../link-open";
 import { useLocateFile, useOpenFile } from "./FileViewer";
 import { LinkChooser } from "./LinkChooser";
-import { PaneSplitContext } from "../pane-focus";
+import { isChatPaneMoveShortcut, PaneSplitContext } from "../pane-focus";
+import { adjacentChatPane } from "../split-view";
 import { shortenHome } from "@shared/path-display";
 import { startDrag } from "../drag";
 import { IS_MAC, IS_WIN, isMod } from "../platform";
@@ -942,13 +943,15 @@ function TerminalView({
         if (e.code === "KeyV") return false;
       }
       // ⌘⌥방향키: 옆 칸으로. 옮겼으면 preventDefault 로 표시해 채팅 칸 전환(App)이 받지 않게 한다.
-      // 그 방향에 칸이 없을 때 채팅 화면이 나뉘어 있고 좌우면 셸에 넘기지 않고 App 이 옆 채팅 칸으로 옮기게 두고, 아니면 셸에 넘긴다.
+      // 옆 터미널 칸이 없으면 실제로 이동할 채팅 칸이 있는 키만 App에 넘긴다.
       if (e.type === "keydown" && isMod(e) && e.altKey && ARROW_DIR[e.code]) {
         if (cbs.current.onFocusPane?.(ARROW_DIR[e.code])) {
           e.preventDefault();
           return false;
         }
-        return !(cbs.current.chatSplit && (e.code === "ArrowLeft" || e.code === "ArrowRight"));
+        const chatPane = cbs.current.chatSplit;
+        return !chatPane || !isChatPaneMoveShortcut(e) ||
+          adjacentChatPane(chatPane.index, chatPane.count, e.code) === undefined;
       }
       // ⌘← / ⌘→: 줄 처음 / 끝. Mac 텍스트 필드와 같은 손놀림. iTerm 기본값처럼 ^A/^E 를 보낸다 —
       // Home/End 시퀀스는 zsh 기본 키맵에 없지만 ^A/^E 는 zsh·bash·fish·REPL 이 다 안다. Windows 는 Home/End 키가 있어 두지 않는다.
