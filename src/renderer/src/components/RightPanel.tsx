@@ -71,7 +71,7 @@ export function RightPanel({
     }
   }, [saved]);
   // 분할 화면이면 칸이 좁아 기본으로 접는다. 칸에서 펼치고 접은 건 저장하지 않는다 — 한 칸일 때의 설정을 바꾸지 않게.
-  const split = useContext(PaneSplitContext);
+  const split = useContext(PaneSplitContext) !== null;
   const [splitCollapsed, setSplitCollapsed] = useState(true);
   const collapsed = split ? splitCollapsed : saved.collapsed;
   const previous = useRef<{ tab: RightPanelTab; collapsed: boolean } | null>(null);

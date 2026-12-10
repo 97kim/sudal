@@ -54,6 +54,7 @@ export const nav = {
     workspaceCount_other: "{{count}}개 워크스페이스",
     menu: {
       openSplit: "오른쪽에 나란히 열기",
+      addToSplit: "분할 화면에 열기",
       close: "닫기",
       open: "열기",
       rename: "이름 변경",
@@ -98,6 +99,7 @@ export const nav = {
   empty: {
     newWorkspace: "새 워크스페이스",
     resizeHint: "끌어서 너비 조절 · 두 번 누르면 반반",
+    resizeHeightHint: "끌어서 높이 조절 · 두 번 누르면 반반",
     noSessions: "열린 세션이 없습니다",
     addWorkspace: "워크스페이스를 추가하세요",
     noSessionsHint: "새 세션을 열거나 왼쪽 최근 목록에서 이전 세션을 다시 여세요.",

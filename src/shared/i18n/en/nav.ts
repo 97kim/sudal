@@ -56,6 +56,7 @@ export const nav: DeepPartial<typeof ko> = {
     workspaceCount_other: "{{count}} workspaces",
     menu: {
       openSplit: "Open side by side on the right",
+      addToSplit: "Open in split view",
       close: "Close",
       open: "Open",
       rename: "Rename",
@@ -100,6 +101,7 @@ export const nav: DeepPartial<typeof ko> = {
   empty: {
     newWorkspace: "New workspace",
     resizeHint: "Drag to resize · double-click to split evenly",
+    resizeHeightHint: "Drag to adjust height · double-click to split evenly",
     noSessions: "No open sessions",
     addWorkspace: "Add a workspace",
     noSessionsHint: "Open a new session, or reopen an earlier one from the recent list on the left.",
