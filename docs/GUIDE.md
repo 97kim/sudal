@@ -70,6 +70,8 @@ Commands the app handles itself (`src/shared/app-commands.ts`, marked "handled b
 changes this session's model right away (`/model default` goes back to the CLI default; applies from the next turn, the session is kept, and the header shows the model you set). `/config` opens the settings screen.
 Both exist because the TUI screens can't be shown in SDK mode. These commands aren't sent to the CLI, so they don't appear in the conversation history either.
 
+The Codex model picker shows the catalog returned by the installed CLI. When signed in with ChatGPT, GPT-6.3 Astra requires Codex CLI 0.177.1 or later and access on your account. After updating the CLI, reopen Sudal and check `/model`. [OpenAI model availability](https://help.openai.com/en/articles/20001275-chatgpt-work-and-codex)
+
 Claude's `/mcp` returns only a one-line summary in SDK mode, so it isn't sent to the CLI; it opens the Settings → MCP servers screen instead. That screen reads each server's connection status, errors, and tool list
 read-only in the same way (a CLI without a prompt + `mcpServerStatus()`, `src/main/claude-mcp.ts`). It waits up to 10 seconds for servers to connect. Reconnecting and toggling on/off apply only to that
 process, which makes no sense in an app that starts a new process every turn, so they aren't offered, and OAuth sign-in (needs-auth) has to be done in a terminal.

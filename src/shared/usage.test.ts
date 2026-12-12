@@ -136,6 +136,7 @@ test("가격표: 공식 가격표와 같고, 버전이 겹치는 id 는 더 구�
 
 test("최신 Codex와 Claude 모델을 표준 API 단가로 환산한다", () => {
   const cases = [
+    ["gpt-6.3-astra", "GPT-6.3 Astra", 8, 40, 0.4, 10],
     ["gpt-6.2-astra", "GPT-6.2 Astra", 8, 40, 0.4, 10],
     ["GPT-6.2-SOL", "GPT-6.2 Sol", 2, 10, 0.1, 2.5],
     ["gpt-6.1-terra", "GPT-6.1 Terra", 1, 5, 0.05, 1.25],
@@ -153,6 +154,16 @@ test("최신 Codex와 Claude 모델을 표준 API 단가로 환산한다", () =>
   assert.equal(resolvePrice("claude-sonnet-5")?.cacheRead, 0.2);
   const fallback = resolvePrice("codex-unknown")!;
   assert.equal(fallback.cacheWrite, fallback.input, "the older estimate still counts tokens now reported as writes");
+});
+
+test("GPT-6.3 Astra는 입력 272,000 토큰을 넘긴 요청 전체에 장문 단가를 적용한다", () => {
+  const tokens = { input: 200_000, cacheRead: 50_000, cacheWrite: 22_000, output: 100_000 };
+  for (const [input, expected] of [[200_000, 5.84], [200_001, 9.680016]]) {
+    const usage = summarizeUsage([rec({ ...tokens, input, requests: 1, provider: "codex", model: "gpt-6.3-astra" })], { from: NOW, to: NOW }, { now: NOW });
+    assert.deepEqual(usage.totals.unpricedModels, []);
+    assert.equal(usage.byModel[0].priced, true);
+    assert.ok(Math.abs(usage.totals.costUsd - expected) < 1e-9);
+  }
 });
 
 test("Argon uses official Standard API conversion rates including cached input", () => {

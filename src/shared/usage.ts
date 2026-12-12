@@ -96,6 +96,9 @@ export const DEFAULT_PRICING: PricingEntry[] = [
   { match: "haiku-3-5", label: "Claude Haiku 3.5", input: 0.8, output: 4, cacheRead: 0.08, cacheWrite: 1, cacheWrite1h: 1.6 },
   // 공식 가격표(developers.openai.com/api/docs/pricing). Standard 기준. 새 모델은 2026-11-24 확인.
   // Codex의 캐시 쓰기 합계에는 보존 시간 구분이 없어 30분 단가를 적용한다.
+  // https://developers.openai.com/api/docs/models/gpt-6.3-astra
+  { match: "gpt-6.3-astra", label: "GPT-6.3 Astra", input: 8, output: 40, cacheRead: 0.4, cacheWrite: 10,
+    longContext: { inputThreshold: 272_000, input: 16, output: 60, cacheRead: 0.8, cacheWrite: 20 } },
   { match: "gpt-6.2-astra", label: "GPT-6.2 Astra", input: 8, output: 40, cacheRead: 0.4, cacheWrite: 10,
     longContext: { inputThreshold: 272_000, input: 16, output: 60, cacheRead: 0.8, cacheWrite: 20 } },
   { match: "gpt-6.2-sol", label: "GPT-6.2 Sol", input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5,
