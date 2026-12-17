@@ -174,7 +174,6 @@ export function Composer({
   }, [draftKey, eligibleTurn]);
   const insertPrediction = () => {
     if (!prediction) return;
-    setDismissedTurn(eligibleTurn);
     setText(prediction);
     setCaret(prediction.length);
     ref.current?.focus();
@@ -648,7 +647,6 @@ export function Composer({
             ref={ref}
             value={text}
             onChange={(e) => {
-              if (predictionTurnId) setDismissedTurn(predictionTurnId);
               setText(e.target.value);
               setCaret(e.target.selectionStart);
             }}
