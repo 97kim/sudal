@@ -198,9 +198,13 @@ Drag the left edge to change the width (360~1200px, saved), and collapse or expa
 the cursor and undo are kept. Unsaved tabs are marked with a dot, and closing one asks "Save and close / Discard and close / Keep editing". If the file was changed outside after you read it,
 saving shows a conflict banner offering "Overwrite with my content / Reload from disk". Saving is allowed only inside the session's repository (or the working directory if there's none).
 The language is lazy-loaded by file name. Binary files and files over 1MB get a read-only notice only. Images (png/jpg/gif/webp/bmp/ico/avif/svg, up to 12MB) are
-passed by main as a data URL, and the editor shows a preview on a checkerboard (with size and file weight, toggling between fit-to-screen and actual size; SVG is also drawn only as an `<img>`). Markdown (`.md/.markdown/.mdx`) first opens as a preview
+passed by main as a data URL, and the editor shows a preview on a checkerboard (with dimensions and file size; SVG is also drawn only as an `<img>`). Markdown (`.md/.markdown/.mdx`) first opens as a preview
 rendered by the same renderer as the chat with document styling (`.md-doc`: large headings and dividers, a 780px reading width, striped tables), and you switch with "Edit" in the header (what you're editing is reflected in the preview as is, and the editor is only hidden so undo stays). Clicking the path of a Read tool card
 selects that call's `offset`/`limit` line range and opens it scrolled to the center (if it's already open, it just moves).
+
+In the **image viewer**, zoom with the − and + buttons, the mouse wheel, or a trackpad pinch. Drag a zoomed image to pan.
+Click the percentage to return to actual size (100%) or **Fit to screen** to see the entire image as the panel resizes. Double-click the image to switch between the two views.
+With the image area focused, press `+` or `=` to zoom in, `-` to zoom out, or `0` to return to actual size.
 
 **HTML files** (`.html`, `.htm`, `.xhtml`) open in Preview in the file tab. Choose **Edit** to change the code, then **Preview** to see unsaved changes.
 Links to specific lines open the editor with those lines selected. The preview runs in a temporary session isolated from the app and the in-app browser.
