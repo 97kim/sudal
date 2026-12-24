@@ -8,6 +8,7 @@ import { randomBytes } from "node:crypto";
 import { constants, createReadStream, promises as fs, type BigIntStats } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
+import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { isInsideRel, isWithin } from "./path-within";
 import type { AddressInfo } from "node:net";
@@ -46,7 +47,7 @@ const MIME: Record<string, string> = {
 };
 
 /** 점으로 시작하는 조각(.env·.git·.ssh 등)이 있는 경로. 비밀이 들어 있기 쉬워 미리보기로 주지 않는다. */
-function hasHiddenSegment(rel: string): boolean {
+export function hasHiddenSegment(rel: string): boolean {
   return rel.split(/[\\/]/).some((seg) => seg.startsWith("."));
 }
 
@@ -83,7 +84,7 @@ async function checkDirectoryChain(chain: DirectoryStamp[], root: string): Promi
   return retry ? "retry" : "stable";
 }
 
-async function openVisualization(file: string, expected: FileIdentity): Promise<{ handle: FileHandle; stat: BigIntStats } | null> {
+async function openVerifiedFile(file: string, expected: FileIdentity): Promise<{ handle: FileHandle; stat: BigIntStats } | null> {
   let handle: FileHandle | undefined;
   try {
     // NOFOLLOW guards the leaf where supported. NONBLOCK avoids waiting on a
@@ -101,6 +102,34 @@ async function openVisualization(file: string, expected: FileIdentity): Promise<
   } finally {
     await handle?.close().catch(() => {});
   }
+}
+
+/** 자동으로 열리는 에디터 미리보기에는 정적 리소스만 제공한다. 일반 파일·숨김 경로·심링크는 제외한다. */
+export async function previewAsset(root: string, pathname: string): Promise<Response | null> {
+  const rel = decodeURIComponent(pathname.slice(1));
+  if (!rel || /[\\:\0]/.test(rel) || hasHiddenSegment(rel)) return null;
+  const path = resolve(root, rel);
+  const type = MIME[extname(path).toLowerCase()];
+  if (!isWithin(root, path) || !type || !/^(image|font|audio|video)\/|^text\/(css|javascript)\b/.test(type)) return null;
+  const stat = await fs.lstat(path, { bigint: true });
+  if (!stat.isFile()) return null;
+  // 대소문자를 구분하지 않는 파일 시스템에서는 요청과 실제 표기가 다를 수 있다.
+  // 경로가 달라졌다면 상위 폴더의 심링크는 거부하고 실제 경로와 파일 식별자를 함께 확인한다.
+  const real = await fs.realpath(path);
+  if (!isWithin(root, real) || hasHiddenSegment(relative(root, real))) return null;
+  if (real !== path && !(await directoryChain(dirname(path)))) return null;
+  const opened = await openVerifiedFile(real, stat);
+  if (!opened) return null;
+  const stream = opened.handle.createReadStream();
+  return new Response(Readable.toWeb(stream) as ReadableStream<Uint8Array<ArrayBuffer>>, {
+    headers: {
+      "Content-Type": type,
+      "Content-Length": String(opened.stat.size),
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+      "Access-Control-Allow-Origin": "*",
+    },
+  });
 }
 
 export class PreviewServer {
@@ -197,7 +226,7 @@ export class PreviewServer {
         if (!chain) return null;
         expected ??= await fs.lstat(file, { bigint: true });
         if (!expected.isFile()) return null;
-        const opened = await openVisualization(file, expected);
+        const opened = await openVerifiedFile(file, expected);
         if (!opened) return null;
         let result: "stable" | "retry" | "invalid";
         try {
@@ -255,7 +284,7 @@ export class PreviewServer {
     if (rel.includes("\0")) return deny(400, "bad request");
     if ("file" in scope) {
       if (rel !== basename(scope.file)) return deny(404, "not found");
-      const opened = await openVisualization(scope.file, scope.identity);
+      const opened = await openVerifiedFile(scope.file, scope.identity);
       if (!opened) return deny(404, "not found");
       try {
         if (res.destroyed) return;

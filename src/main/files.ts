@@ -66,7 +66,7 @@ async function realishDeep(p: string): Promise<string> {
 }
 
 /** 심링크를 푼 절대 경로. 파일이 없으면(삭제된 파일) 부모 디렉토리만 푼다 — git 루트는 realpath 로 오므로 맞춰야 상대 경로가 나온다. */
-async function realish(p: string): Promise<string> {
+export async function realish(p: string): Promise<string> {
   try {
     return await fs.realpath(p);
   } catch {

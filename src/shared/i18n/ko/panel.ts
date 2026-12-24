@@ -321,6 +321,7 @@ export const panel = {
     preview: "미리보기",
     attachTitle: "선택한 코드(없으면 커서 줄)를 경로:줄과 함께 채팅 입력창에 넣습니다 ({{kAttach}})",
     attach: "채팅에 첨부",
+    htmlPreviewFailed: "HTML 미리보기를 열 수 없습니다. 편집을 눌러 코드를 확인하세요.",
     openInBrowserTitle: "인앱 브라우저에서 이 HTML 파일을 미리 봅니다. 파일을 저장하면 미리보기도 갱신됩니다.",
     openInBrowser: "인앱 브라우저에서 보기",
     lspTitle: "언어 서버 연결됨 — 자동완성·진단·hover, F12 정의로 이동",

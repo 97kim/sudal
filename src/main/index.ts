@@ -36,7 +36,7 @@ import { intlLocale, isLanguageSetting, resolveLocale, LANGUAGE_SETTING_DEFAULT,
 import { appMsg, mainI18n, mt, setMainLocale } from "./i18n";
 import { legacyWorktreeDir, migrateUserData, removeLegacyInstall, type UserDataMigration } from "./legacy-name";
 import { msgText, type Msg, type MsgKey } from "@shared/i18n/msg";
-import { NOTIFY_ON_DONE_DEFAULT, isNewTabPolicy, isNotifyOnDone, shouldNotifyDone, PROVIDERS, IPC, MAX_CONCURRENT_DEFAULT, MAX_CONCURRENT_MAX, MAX_CONCURRENT_MIN, SESSION_IDLE_MINUTES_DEFAULT, SESSION_IDLE_MINUTES_MAX, SESSION_IDLE_MINUTES_MIN, type AppSettingsDto, type AppInfoDto, type UpdateCheckDto, type UpdateRunResult, type UpdateStatusDto, type ChatEventEnvelope, type ChatSendDto, type ChatSendResult, type CompactResult, type ControlOpenDto, type InstallStatusDto, type CliCandidateDto, type CliDiagnosticsDto, type CliStatusDto, type OverrideSetResultDto, type Provider, type RendererErrorDto, type SessionConfigDto, type ShortcutName, type SwitchProviderDto, type UsageSettingsDto, type VerifyStartResult, type FanoutStartDto, type FanoutStartResult, type FanoutCompareDto, type FanoutAdoptResult, type RateLimitWindowDto, type UsageStatusDto, type MobileStatusDto, type WorkspaceStateDto, type ManagedWorktreeDto, SearchResultDto } from "@shared/ipc";
+import { NOTIFY_ON_DONE_DEFAULT, isNewTabPolicy, isNotifyOnDone, shouldNotifyDone, PROVIDERS, IPC, HTML_PREVIEW_PARTITION, MAX_CONCURRENT_DEFAULT, MAX_CONCURRENT_MAX, MAX_CONCURRENT_MIN, SESSION_IDLE_MINUTES_DEFAULT, SESSION_IDLE_MINUTES_MAX, SESSION_IDLE_MINUTES_MIN, type AppSettingsDto, type AppInfoDto, type UpdateCheckDto, type UpdateRunResult, type UpdateStatusDto, type ChatEventEnvelope, type ChatSendDto, type ChatSendResult, type CompactResult, type ControlOpenDto, type InstallStatusDto, type CliCandidateDto, type CliDiagnosticsDto, type CliStatusDto, type OverrideSetResultDto, type Provider, type RendererErrorDto, type SessionConfigDto, type ShortcutName, type SwitchProviderDto, type UsageSettingsDto, type VerifyStartResult, type FanoutStartDto, type FanoutStartResult, type FanoutCompareDto, type FanoutAdoptResult, type RateLimitWindowDto, type UsageStatusDto, type MobileStatusDto, type WorkspaceStateDto, type ManagedWorktreeDto, SearchResultDto } from "@shared/ipc";
 import {
   periodRange,
   summarizeUsage,
@@ -70,6 +70,7 @@ import { handoffBriefPrompt, handoffNotePermission, NOTE_FILE } from "@shared/ha
 import { lastReplyText } from "@shared/session-state";
 import { parseCron } from "@shared/cron";
 import { PreviewServer } from "./preview-server";
+import { HTML_PREVIEW_SCHEME, HtmlPreviews, protectHtmlPreview } from "./html-preview";
 import { browserNetFailures, clearBrowserNetFailures, lockBrowserPermissions, watchBrowserNetwork } from "./browser-net";
 import { browserConsoleLines, watchBrowserConsole } from "./browser-console";
 import type { BrowserRect, KeyInput } from "@shared/browser-control";
@@ -93,7 +94,7 @@ import { parseVerifyCommands } from "@shared/verify";
 import { FANOUT_PROMPT_EXCERPT, FANOUT_SUMMARY_EXCERPT, allSettled, changeStats, excerpt, fanoutTabTitle, validateFanoutRequest, variantLabel } from "@shared/fanout";
 import type { FanoutEvent, FanoutVariant, VerifyEvent } from "@shared/chat-events";
 import { ControlServer, controlPipeName } from "./control-server";
-import { writeFileView, listDirectory, locateFiles, readFileView, createPath, renamePath, resolveDeletable, repoRoot } from "./files";
+import { writeFileView, listDirectory, locateFiles, readFileView, createPath, renamePath, resolveDeletable, realish, repoRoot } from "./files";
 import { gitChanges, gitCommit, gitDiffFor, gitInfo, gitRevert } from "./git";
 import {
   applyPatch,
@@ -889,7 +890,7 @@ function isExternalUrl(url: string): boolean {
 }
 
 /**
- * <webview> 보안: 렌더러가 무엇을 요청하든 preload 없이, node 없이, 샌드박스로, http(s) 만 붙인다.
+ * 모든 웹뷰는 preload·Node 없이 샌드박스에서 실행한다. 파일 미리보기는 전용 세션과 발급한 URL만 허용한다.
  * 웹뷰가 새 창을 열려 하면 새 브라우저 탭으로 연다(팝업 없음) — browser-webview.ts.
  */
 function hardenWebviews() {
@@ -899,9 +900,14 @@ function hardenWebviews() {
       prefs.nodeIntegration = false;
       prefs.contextIsolation = true;
       prefs.sandbox = true;
+      if (params.partition === HTML_PREVIEW_PARTITION && htmlPreviews.has(params.src ?? "")) return;
       if (params.partition !== BROWSER_PARTITION || !/^https?:\/\//i.test(params.src ?? "")) event.preventDefault();
     });
     if (contents.getType() === "webview") {
+      if (contents.session === htmlPreviewSession) {
+        protectHtmlPreview(contents);
+        return;
+      }
       attachWebviewHandlers(contents);
       contents.on("will-navigate", (event, url) => {
         if (!/^https?:\/\//i.test(url)) event.preventDefault();
@@ -920,6 +926,8 @@ const approvedRoots = new Set<string>();
 const pausedBrowserAgents = new Set<string>();
 /** 에디터의 HTML 을 인앱 브라우저로 보여 주는 로컬 정적 서버(처음 쓸 때 뜬다). */
 const previewServer = new PreviewServer();
+const htmlPreviews = new HtmlPreviews();
+let htmlPreviewSession: Electron.Session | undefined;
 /** 검증 실행기 — 결과는 verify 이벤트로 탭 기록에 남는다(sessions 가 준비된 뒤 note 로 이어진다). */
 const verifyRunner = new VerifyRunner((tabId, event) => sessions?.note(tabId, event));
 let feedbackRunner: VerificationFeedbackRunner | undefined;
@@ -3241,6 +3249,26 @@ function registerIpc() {
     if (!isKnownCwd(cwd)) throw new Error(unknownCwd());
     return readFileView(cwd, path, await cliDiscovery().buildEnv());
   });
+  ipcMain.handle(IPC.htmlPreview, async (event, cwd: string, path: string, text: string) => {
+    if (typeof cwd !== "string" || typeof path !== "string" || typeof text !== "string") throw new Error(mt("main.error.badArgs"));
+    if (!isKnownCwd(cwd)) throw new Error(unknownCwd());
+    const generation = htmlPreviews.generation;
+    const [root, file] = await Promise.all([
+      repoRoot(cwd, await cliDiscovery().buildEnv()),
+      realish(resolve(cwd, path)),
+    ]);
+    // 창이 닫히거나 새로고침된 뒤에는 정리할 렌더러가 없으므로 URL을 만들지 않는다.
+    if (!event.senderFrame || generation !== htmlPreviews.generation) throw new Error(mt("main.error.previewArtifactUnavailable"));
+    if (!htmlPreviewSession) {
+      const partition = session.fromPartition(HTML_PREVIEW_PARTITION);
+      htmlPreviews.install(partition);
+      htmlPreviewSession = partition;
+    }
+    return htmlPreviews.create(root, file, text);
+  });
+  ipcMain.on(IPC.releaseHtmlPreview, (_e, url: unknown) => {
+    if (typeof url === "string") htmlPreviews.release(url);
+  });
   ipcMain.handle(IPC.fileList, (_e, dir: string) => {
     if (typeof dir !== "string" || !isInsideKnownCwd(dir)) return [];
     return listDirectory(dir);
@@ -3796,6 +3824,7 @@ function createWindow(): BrowserWindow {
   // 메인 프레임이 실제로 새 문서로 바뀌었을 때만 준비를 푼다. did-start-navigation 은 will-navigate 로 막힌 이동에도 와서,
   // 화면과 리스너는 그대로인데 준비 신호가 다시 오지 않아 이후 요청이 대기열에 갇혔다.
   win.webContents.on("did-navigate", () => {
+    htmlPreviews.clear();
     codexPredictions.cancelActive();
     controlOpenReady = false;
   });
@@ -3811,10 +3840,14 @@ function createWindow(): BrowserWindow {
     unresponsive = undefined;
   });
   win.webContents.on("render-process-gone", () => {
+    htmlPreviews.clear();
     unresponsive = undefined;
     codexPredictions.cancelActive();
   });
-  win.on("closed", () => codexPredictions.cancelActive());
+  win.on("closed", () => {
+    htmlPreviews.clear();
+    codexPredictions.cancelActive();
+  });
   // Windows 는 ⌘ 자리에 Ctrl 을 써서 앱 단축키(Ctrl+R·L 등)가 셸 편집키와 겹친다. 메뉴 가속기는 터미널보다 먼저 키를 가져가므로,
   // 터미널에 포커스가 있을 때 그 키만 이번 입력에 한해 메뉴를 끈다. 키 입력마다 다시 정하므로 다른 키에는 남지 않는다.
   if (process.platform === "win32") {
@@ -3865,7 +3898,10 @@ function createWindow(): BrowserWindow {
 }
 
 hardenWebviews();
-protocol.registerSchemesAsPrivileged([{ scheme: CHAT_ATTACHMENT_SCHEME, privileges: { standard: true, secure: true, stream: true } }]);
+protocol.registerSchemesAsPrivileged([
+  { scheme: CHAT_ATTACHMENT_SCHEME, privileges: { standard: true, secure: true, stream: true } },
+  { scheme: HTML_PREVIEW_SCHEME, privileges: { standard: true, corsEnabled: true, stream: true } },
+]);
 // e2e 전용: 빌드마다 서명이 바뀌어 키체인이 허용을 다시 묻고 그 창에 막히므로, 쿠키 암호화에 실제 키체인 대신
 // 고정 키를 쓴다. 고정 키는 보호가 아니라서 평소 실행에서는 켜지지 않게 이 변수로만 연다.
 if (process.platform === "darwin" && process.env.SUDAL_E2E_MOCK_KEYCHAIN === "1") app.commandLine.appendSwitch("use-mock-keychain");

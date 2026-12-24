@@ -321,6 +321,7 @@ export const panel: DeepPartial<typeof ko> = {
     preview: "Preview",
     attachTitle: "Put the selected code (or the cursor line) into the chat input with its path:line ({{kAttach}})",
     attach: "Attach to chat",
+    htmlPreviewFailed: "Could not open the HTML preview. Select Edit to see the code.",
     openInBrowserTitle: "Preview this HTML file in the in-app browser. Saving the file refreshes the preview.",
     openInBrowser: "View in in-app browser",
     lspTitle: "Language server connected — completion, diagnostics, hover, F12 to go to definition",

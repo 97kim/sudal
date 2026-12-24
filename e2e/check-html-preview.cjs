@@ -1,0 +1,257 @@
+// Run after building Sudal. The fixture has its own profile and never uses an agent.
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const { execFileSync } = require('node:child_process');
+const { createSocket } = require('node:dgram');
+const os = require('node:os');
+const path = require('node:path');
+const { pathToFileURL } = require('node:url');
+const { _electron } = require('playwright-core');
+
+// A local receiver detects WebRTC traffic that a fetch-only test misses.
+async function checkWebRTC(preview) {
+  const socket = createSocket('udp4');
+  try {
+    await new Promise((resolve, reject) => {
+      socket.once('error', reject);
+      socket.bind(0, '127.0.0.1', resolve);
+    });
+    let received = 0;
+    socket.on('message', () => received++);
+    const state = await preview.evaluate((view, port) => view.executeJavaScript(`(async () => {
+      const pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:127.0.0.1:${port}' }] });
+      try {
+        pc.createDataChannel('test');
+        await pc.setLocalDescription(await pc.createOffer());
+        await new Promise(resolve => setTimeout(resolve, 1000));
+        return pc.iceGatheringState;
+      } finally { pc.close(); }
+    })()`), socket.address().port);
+    assert.equal(received, 0, 'preview must not send STUN packets');
+    assert.equal(state, 'complete');
+  } finally {
+    socket.close();
+  }
+}
+
+(async () => {
+  const repo = path.resolve(__dirname, '..');
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'sudal-html-e2e-'));
+  const home = path.join(profile, 'home');
+  const project = path.join(home, 'project');
+  fs.mkdirSync(path.join(project, 'pages'), { recursive: true });
+  const restored = path.join(project, 'restored.html');
+  const git = (...args) => execFileSync('git', args, { cwd: project, stdio: 'pipe' });
+  git('init', '-q');
+  fs.writeFileSync(restored, '<h1>Restore me</h1>');
+  git('add', 'restored.html');
+  git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false',
+    '-c', 'core.hooksPath=' + path.join(profile, 'no-hooks'), 'commit', '-m', 'fixture');
+  fs.unlinkSync(restored);
+  const file = path.join(project, 'pages', '한 글.HTML');
+  const html = `<!doctype html>
+<link rel="stylesheet" href="../style.css">
+<h1>original</h1>
+<script src="./page.js"></script>
+<script>document.body.dataset.inline = 'ok'</script>`;
+  fs.writeFileSync(file, html);
+  fs.writeFileSync(path.join(project, 'style.css'), 'h1 { color: rgb(1, 2, 3) }');
+  fs.writeFileSync(path.join(project, 'pages', 'page.js'), "document.querySelector('h1').textContent += '!'");
+  const disabled = path.join(profile, process.platform === 'win32' ? 'disabled.cmd' : 'disabled');
+  fs.writeFileSync(disabled, process.platform === 'win32' ? '@exit /b 1\r\n' : '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  const now = Date.now();
+  const save = (name, data) => fs.writeFileSync(path.join(profile, name), JSON.stringify(data));
+  save('cli-overrides.json', { codex: disabled, claude: disabled, agy: disabled });
+  save('settings.json', { language: 'ko', warmTarget: 'off', otter: false });
+  save('trusted-folders.json', [project]);
+  save('workspaces.json', {
+    version: 1, workspaces: [{ id: 'ws', name: 'HTML', path: project, addedAt: now, lastUsedAt: now }],
+    tabs: [{ id: 'tab', title: 'HTML', workspaceId: 'ws', provider: 'codex', policy: 'ask', sessionId: null, createdAt: now, updatedAt: now, open: true }],
+    openTabIds: ['tab'], activeTabId: 'tab',
+  });
+  const bootstrap = path.join(profile, 'main.mjs');
+  fs.writeFileSync(bootstrap, [
+    "import { app } from 'electron';",
+    "app.setPath('userData', " + JSON.stringify(profile) + ");",
+    "app.setPath('home', " + JSON.stringify(home) + ");",
+    "app.commandLine.appendSwitch('disable-background-timer-throttling');",
+    "app.on('browser-window-created', (_, win) => { win.webContents.setBackgroundThrottling(false); win.setIgnoreMouseEvents(true); win.show = () => { win.setPosition(-10000,-10000); win.showInactive(); }; win.focus = () => {}; });",
+    "await import(" + JSON.stringify(pathToFileURL(path.join(repo, 'out/main/index.js')).href) + ");",
+  ].join('\n'));
+  let app;
+  try {
+    const env = { ...process.env, USERPROFILE: home, HOME: home, CODEX_HOME: path.join(home, '.codex'), SUDAL_APPROVED_ROOTS: project, SUDAL_E2E_MOCK_KEYCHAIN: '1' };
+    delete env.ELECTRON_RUN_AS_NODE;
+    delete env.ELECTRON_RENDERER_URL;
+    app = await _electron.launch({ args: [bootstrap], cwd: repo, env, timeout: 30000 });
+    const page = await app.firstWindow();
+    page.setDefaultTimeout(8000);
+    const open = async (path, line) => {
+      await app.evaluate(({ BrowserWindow }, req) =>
+        BrowserWindow.getAllWindows()[0].webContents.send('control:open', req), { kind: 'file', tabId: 'tab', path, line });
+      await page.waitForFunction(path => [...document.querySelectorAll('[data-file-editor]')]
+        .some(el => el.dataset.fileEditor === path && el.clientHeight > 0), path);
+    };
+    const preview = page.locator('[data-html-preview]');
+    const code = page.locator('[data-file-editor]:visible .cm-content');
+    const read = async () => {
+      await preview.waitFor();
+      await page.waitForFunction(() => {
+        const view = document.querySelector('[data-html-preview]');
+        try { return view?.getURL().startsWith('sudal-html:') && !view.isLoading(); } catch { return false; }
+      });
+      return preview.evaluate(view => view.executeJavaScript(`({
+        title: document.querySelector('h1')?.textContent,
+        color: getComputedStyle(document.querySelector('h1')).color,
+        inline: document.body.dataset.inline,
+        origin: self.origin,
+        bridge: typeof window.sudal,
+        node: typeof window.require
+      })`));
+    };
+    await page.locator('[data-composer-tab="tab"]').waitFor();
+    await open(file);
+    assert.deepEqual(await read(), { title: 'original!', color: 'rgb(1, 2, 3)', inline: 'ok', origin: 'null', bridge: 'undefined', node: 'undefined' });
+    const { width, height } = await preview.boundingBox();
+    assert.ok(width > 300 && height > 100, 'preview should fill the editor');
+    const guestId = await preview.evaluate(view => view.getWebContentsId());
+    assert.equal(await app.evaluate(({ webContents, session }, id) => {
+      const partition = webContents.fromId(id).session;
+      return !partition.isPersistent() && partition !== session.defaultSession && partition !== session.fromPartition('persist:sudal-browser');
+    }, guestId), true);
+    const policy = await preview.evaluate(view => view.executeJavaScript(`new Promise(resolve => {
+      document.addEventListener('securitypolicyviolation', event => resolve(event.effectiveDirective), { once: true });
+      fetch('https://example.invalid/data').catch(() => {});
+    })`));
+    assert.equal(policy, 'connect-src');
+    await checkWebRTC(preview);
+    const initial = await preview.evaluate(view => view.getURL());
+    await app.evaluate(({ ipcMain }) => {
+      globalThis.released = [];
+      ipcMain.on('file:release-html-preview', (_, url) => globalThis.released.push(url));
+    });
+    const blocked = await preview.evaluate(view => view.executeJavaScript(`(async () => {
+      const directives = new Set();
+      document.addEventListener('securitypolicyviolation', e => directives.add(e.effectiveDirective));
+      const image = new Image();
+      image.src = 'https://example.invalid/test.png';
+      const script = document.createElement('script');
+      script.src = 'https://example.invalid/test.js';
+      document.body.appendChild(script);
+      const popup = window.open('https://example.invalid/') === null;
+      const link = document.createElement('a');
+      link.href = 'https://example.invalid/next';
+      document.body.appendChild(link);
+      const canceled = () => !link.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+      let handled = false;
+      link.addEventListener("click", event => { handled = !event.defaultPrevented; }, { once: true });
+      const navigation = canceled();
+      link.href = 'data:text/plain,example';
+      link.download = 'example.txt';
+      const download = canceled();
+      const svgLink = document.createElementNS('http://www.w3.org/2000/svg', 'a');
+      svgLink.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:href', 'https://example.invalid/');
+      document.body.appendChild(svgLink);
+      const svg = !svgLink.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+      link.removeAttribute('download');
+      link.setAttribute('href', ' #section');
+      const anchor = !canceled();
+      await new Promise(resolve => setTimeout(resolve, 150));
+      return { popup, navigation, download, svg, anchor, handled, directives: [...directives] };
+    })()`));
+    assert.ok(blocked.popup && blocked.navigation && blocked.download && blocked.svg);
+    assert.ok(blocked.anchor && blocked.handled);
+    assert.ok(blocked.directives.includes('img-src') && blocked.directives.includes('script-src-elem'));
+    assert.equal((await preview.evaluate(view => view.getURL())).split('#')[0], initial);
+    const images = await preview.evaluate(view => view.executeJavaScript(`(async () => {
+      const icon = '<svg xmlns="http://www.w3.org/2000/svg" width="7" height="7"/>';
+      const blob = URL.createObjectURL(new Blob([icon], { type: 'image/svg+xml' }));
+      try {
+        return await Promise.all(['data:image/svg+xml,' + encodeURIComponent(icon), blob].map(async src => {
+          const img = new Image();
+          img.src = src;
+          await img.decode();
+          return img.naturalWidth;
+        }));
+      } finally { URL.revokeObjectURL(blob); }
+    })()`));
+    assert.deepEqual(images, [7, 7]);
+    assert.equal(await code.isVisible(), false);
+    assert.equal(await page.locator('[data-editor-tab]').count(), 1);
+    await page.locator('[data-html-view="edit"]').click();
+    await code.click();
+    assert.ok(await app.evaluate((_, url) => globalThis.released.includes(url), initial));
+    await page.keyboard.press('ControlOrMeta+a');
+    await page.keyboard.insertText(html.replace('original', 'draft'));
+    await page.locator('[data-html-view="preview"]').click();
+    assert.equal((await read()).title, 'draft!');
+    assert.equal(fs.readFileSync(file, 'utf8'), html);
+    await open(file, 3);
+    await code.waitFor();
+    await page.waitForFunction(() => window.getSelection()?.toString() === '<h1>draft</h1>');
+    await page.keyboard.press('ControlOrMeta+z');
+    await page.locator('[data-html-view="preview"]').click();
+    assert.equal((await read()).title, 'original!');
+    await page.locator('[data-open-in-browser]').click();
+    await page.locator('webview[partition="persist:sudal-browser"]').waitFor();
+    assert.equal(await page.locator('[data-editor-tab]').count(), 2);
+    const other = path.join(project, 'other.htm');
+    fs.writeFileSync(other, '<h1>linked line</h1>');
+    await open(other, 1);
+    await code.waitFor();
+    await page.waitForFunction(() => window.getSelection()?.toString() === '<h1>linked line</h1>');
+    assert.equal(await preview.count(), 0);
+    const markdown = path.join(project, 'note.md');
+    fs.writeFileSync(markdown, '# Markdown');
+    await open(markdown);
+    await page.locator('[data-md-preview] h1').waitFor();
+    await page.locator('[data-md-view="edit"]').click();
+    await code.waitFor();
+    await open(restored);
+    await code.waitFor();
+    await code.click();
+    await page.keyboard.insertText('saved');
+    await page.locator('[data-file-editor]:visible [data-save-button]').click();
+    await page.locator('[data-file-editor]:visible [data-save-msg]').waitFor();
+    assert.ok(fs.readFileSync(restored, 'utf8').includes('saved'));
+    assert.ok(await code.isVisible(), 'restoring a deleted file must keep editing active');
+    assert.equal(await preview.count(), 0);
+
+    const xhtml = path.join(project, 'page.XHTML');
+    const css = fs.existsSync(path.join(project, 'Style.css')) ? 'Style.css' : 'style.css';
+    fs.writeFileSync(xhtml, `<html xmlns="http://www.w3.org/1999/xhtml">
+      <head><link rel="stylesheet" href="${css}" /><script type="text/javascript" /></head>
+      <body><h1>XML heading</h1></body></html>`);
+    await open(xhtml);
+    const xml = await read();
+    assert.equal(xml.title, 'XML heading');
+    assert.equal(xml.color, 'rgb(1, 2, 3)');
+    assert.equal(await preview.evaluate(v => v.executeJavaScript('document.contentType')), 'application/xhtml+xml');
+    const xmlUrl = await preview.evaluate(v => v.getURL());
+    await preview.evaluate(v => v.dispatchEvent(new Event('render-process-gone')));
+    await page.getByText('HTML 미리보기를 열 수 없습니다.', { exact: false }).waitFor();
+    assert.ok(await app.evaluate((_, url) => globalThis.released.includes(url), xmlUrl));
+    const active = page.locator('[data-file-editor]:visible');
+    await active.locator('[data-html-view="edit"]').click();
+    await active.locator('[data-html-view="preview"]').click();
+    assert.equal((await read()).title, 'XML heading');
+    const recoveredUrl = await preview.evaluate(v => v.getURL());
+    const svg = path.join(project, 'image.svg');
+    fs.writeFileSync(svg, '<svg xmlns="http://www.w3.org/2000/svg" />');
+    await open(svg);
+    await active.locator('[data-image-preview]').waitFor();
+    assert.ok(await active.locator('[data-open-in-browser]').isVisible());
+    assert.equal(await preview.count(), 0);
+    assert.ok(await app.evaluate((_, url) => globalThis.released.includes(url), recoveredUrl));
+    await open(xhtml);
+    assert.equal((await read()).title, 'XML heading');
+    const closingUrl = await preview.evaluate(v => v.getURL());
+    await page.locator('[data-editor-tab][data-active] [data-editor-tab-close]').click();
+    await preview.waitFor({ state: 'detached' });
+    assert.ok(await app.evaluate((_, url) => globalThis.released.includes(url), closingUrl));
+    console.log('HTML/XHTML preview, isolation, draft, reveal, undo, recovery, browser tab, Markdown and SVG: passed');
+  } finally {
+    await app?.close();
+    fs.rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
+})().catch(error => { console.error(error); process.exitCode = 1; });
