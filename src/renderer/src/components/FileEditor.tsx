@@ -2,7 +2,7 @@
 // (예전 오버레이 FileViewer 의 본문을 패널용으로 옮긴 것. 헤더는 패널의 탭 스트립이 맡는다.)
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import type { FileViewDto } from "@shared/ipc";
+import { HTML_PREVIEW_PARTITION, type FileViewDto } from "@shared/ipc";
 import { formatCodeAttachment } from "@shared/attachments";
 import { CodeEditor } from "./CodeEditor";
 import { buildDiff } from "./FileViewer";
@@ -53,13 +53,14 @@ export function FileEditor({
   const [saveMsg, setSaveMsg] = useState<{ ok: true } | { ok: false; text: string } | null>(null);
   const [conflict, setConflict] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
-  // 마크다운은 미리보기로 열고, "편집" 으로 전환한다. 에디터는 숨겨 둘 뿐 내리지 않아 전환해도 커서·undo 가 남는다.
+  // 마크다운과 HTML은 미리보기로 열고, "편집" 으로 전환한다. 에디터는 숨겨 둘 뿐 내리지 않아 전환해도 커서·undo 가 남는다.
   const isMarkdown = /\.(md|markdown|mdx)$/i.test(path);
   const filePath = file?.path;
   const docBase = useMemo(() => (filePath ? { cwd, file: filePath } : undefined), [cwd, filePath]);
-  const [mdView, setMdView] = useState<"preview" | "edit">("preview");
-  // HTML(·SVG)은 인앱 브라우저 탭에서 렌더해 본다. 저장하면 열려 있는 미리보기 탭이 새로고침된다.
-  const isHtml = /\.(html?|xhtml|svg)$/i.test(path);
+  const [view, setView] = useState<"preview" | "edit">(reveal ? "edit" : "preview");
+  const isHtml = /\.(html?|xhtml)$/i.test(path);
+  const canPreview = isMarkdown || (isHtml && !file?.missing);
+  const previewing = canPreview && view === "preview";
   const [attachNonce, setAttachNonce] = useState(0);
   const [attachMsg, setAttachMsg] = useState<string | null>(null);
   const onAttachSel = (sel: { text: string; line: number; endLine: number }) => {
@@ -68,6 +69,7 @@ export function FileEditor({
     setAttachMsg(sel.endLine !== sel.line ? t("panel.editor.attachedLines", { from: sel.line, to: sel.endLine }) : t("panel.editor.attachedLine", { line: sel.line }));
     setTimeout(() => setAttachMsg(null), 1500);
   };
+  // 별도 브라우저 탭은 저장된 파일을 열고 저장할 때마다 새로고침한다.
   const previewUrl = useRef<string | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const openInBrowser = useCallback(async () => {
@@ -84,7 +86,7 @@ export function FileEditor({
   }, [cwd, path, onOpenBrowser]);
   // 줄 이동 요청이 오면 편집 화면으로 (미리보기에는 줄이 없다)
   useEffect(() => {
-    if (reveal) setMdView("edit");
+    if (reveal) setView("edit");
   }, [reveal?.nonce]);
   // 담당 언어 서버가 있는 파일(TS/JS·Python)이면 탭 cwd 의 그 서버에 붙인다(루트는 main 이 정한다). 없으면 null 로 두고 문법 하이라이트만.
   // 서버가 죽으면 클라이언트를 놓는다 — 놓지 않으면 요청이 영원히 대기하고 배지만 켜져 있다.
@@ -126,6 +128,8 @@ export function FileEditor({
       .then((f) => {
         if (!alive) return;
         setFile(f);
+        // 삭제된 HTML을 편집해 복원해도 저장 직후 미리보기로 전환하지 않는다.
+        if (isHtml && f.missing) setView("edit");
         const disk = f.content ?? f.headContent ?? "";
         // 패널을 접거나 다른 탭·화면에 갔다 와서 다시 마운트된 것이면 미저장 본문을 되살린다.
         const draft = getEditorDraft(path);
@@ -152,7 +156,7 @@ export function FileEditor({
     return () => {
       alive = false;
     };
-  }, [cwd, path, reloadKey, setDirty]);
+  }, [cwd, path, reloadKey, setDirty, isHtml]);
 
   const save = useCallback(
     async (force = false): Promise<boolean> => {
@@ -215,7 +219,7 @@ export function FileEditor({
 
   return (
     <div className={`flex h-full min-h-0 flex-col ${visible ? "" : "hidden"}`} data-file-editor={path} data-dirty={dirty ? "true" : undefined}>
-      <div className="flex items-center gap-2 border-b border-line px-3 py-1.5 text-[11px]">
+      <div className="@container flex items-center gap-2 border-b border-line px-3 py-1.5 text-[11px]">
         <span className="mono min-w-0 flex-1 truncate text-muted" title={file?.path ?? path}>
           {file?.relPath ?? path}
         </span>
@@ -225,22 +229,23 @@ export function FileEditor({
             <span className="text-ok">+{diff!.added}</span> <span className="text-err">−{diff!.deleted}</span>
           </span>
         )}
-        {isMarkdown && editable && (
-          <span className="flex overflow-hidden rounded-md border border-line text-[10.5px]" data-md-toggle>
+        {canPreview && editable && (
+          <span className="flex shrink-0 overflow-hidden rounded-md border border-line text-[10.5px]" data-md-toggle={isMarkdown || undefined}>
             {(["preview", "edit"] as const).map((v) => (
               <button
                 key={v}
-                onClick={() => setMdView(v)}
-                className={`px-2 py-0.5 ${mdView === v ? "bg-panel-2 text-fg" : "text-muted hover:text-fg"}`}
-                data-md-view={v}
-                aria-pressed={mdView === v}
+                onClick={() => setView(v)}
+                className={`px-2 py-0.5 ${view === v ? "bg-panel-2 text-fg" : "text-muted hover:text-fg"}`}
+                data-md-view={isMarkdown ? v : undefined}
+                data-html-view={isHtml ? v : undefined}
+                aria-pressed={view === v}
               >
                 {v === "preview" ? t("panel.editor.preview") : t("common.edit")}
               </button>
             ))}
           </span>
         )}
-        {editable && onAttach && (
+        {editable && onAttach && !(isHtml && previewing) && (
           <button
             onClick={() => setAttachNonce((n) => n + 1)}
             className="flex items-center gap-1 rounded-md border border-line px-2 py-0.5 text-[10.5px] text-muted hover:bg-panel-2 hover:text-fg"
@@ -256,15 +261,16 @@ export function FileEditor({
             {attachMsg}
           </span>
         )}
-        {isHtml && (
+        {(isHtml || /\.svg$/i.test(path)) && (
           <button
             onClick={() => void openInBrowser()}
             className="flex items-center gap-1 rounded-md border border-line px-2 py-0.5 text-[10.5px] text-muted hover:bg-panel-2 hover:text-fg"
             title={t("panel.editor.openInBrowserTitle")}
+            aria-label={t("panel.editor.openInBrowser")}
             data-open-in-browser
           >
             <Icon name="globe" size={11} />
-            {t("panel.editor.openInBrowser")}
+            <span className="hidden @[480px]:inline">{t("panel.editor.openInBrowser")}</span>
           </button>
         )}
         {previewError && (
@@ -327,12 +333,15 @@ export function FileEditor({
                 {t("panel.editor.deletedFile")}
               </div>
             )}
-            {isMarkdown && mdView === "preview" && (
+            {isMarkdown && previewing && (
               <div className="min-h-0 flex-1 overflow-auto px-8 py-6" style={{ userSelect: "text" }} data-md-preview>
                 <Markdown text={text} variant="doc" base={docBase} />
               </div>
             )}
-            <div className={`min-h-0 flex-1 ${isMarkdown && mdView === "preview" ? "hidden" : ""}`}>
+            {isHtml && previewing && visible && (
+              <HtmlPreview cwd={cwd} path={file.path} text={text} />
+            )}
+            <div className={`min-h-0 flex-1 ${previewing ? "hidden" : ""}`}>
               <CodeEditor
                 key={file.path}
                 path={file.path}
@@ -340,7 +349,7 @@ export function FileEditor({
                 docVersion={reloadKey}
                 original={file.headContent}
                 lsp={lsp}
-                reveal={reveal}
+                reveal={previewing ? null : reveal}
                 attachRequest={attachNonce}
                 onAttach={onAttachSel}
                 onChange={(t) => {
@@ -358,6 +367,63 @@ export function FileEditor({
         )}
       </div>
     </div>
+  );
+}
+
+function HtmlPreview({ cwd, path, text }: { cwd: string; path: string; text: string }) {
+  const { t } = useTranslation();
+  const ref = useRef<HTMLWebViewElement>(null);
+  const [preview, setPreview] = useState<{ src: string; fail: () => void } | null>();
+  useEffect(() => {
+    let active = true;
+    let url: string | undefined;
+    const dispose = () => {
+      active = false;
+      if (url) window.sudal.files.releaseHtmlPreview(url);
+      url = undefined;
+    };
+    const fail = () => {
+      if (!active) return;
+      dispose();
+      setPreview(null);
+    };
+    setPreview(undefined);
+    void window.sudal.files.previewHtml(cwd, path, text).then((src) => {
+      url = src;
+      if (!active) return dispose();
+      setPreview({ src, fail });
+    }).catch(fail);
+    return dispose;
+  }, [cwd, path, text]);
+
+  useEffect(() => {
+    const guest = ref.current;
+    if (!guest || !preview) return;
+    const { src, fail } = preview;
+    const onLoadError = (event: Event) => {
+      const { isMainFrame, errorCode } = event as Event & { isMainFrame: boolean; errorCode: number };
+      if (isMainFrame && errorCode !== -3) fail();
+    };
+    guest.addEventListener("did-fail-load", onLoadError);
+    guest.addEventListener("render-process-gone", fail);
+    guest.setAttribute("src", src);
+    return () => {
+      guest.removeEventListener("did-fail-load", onLoadError);
+      guest.removeEventListener("render-process-gone", fail);
+    };
+  }, [preview]);
+
+  if (preview === undefined) return <Empty>{t("common.loading")}</Empty>;
+  if (preview === null) return <Empty>{t("panel.editor.htmlPreviewFailed")}</Empty>;
+  return (
+    <webview
+      key={preview.src}
+      ref={ref}
+      partition={HTML_PREVIEW_PARTITION}
+      className="min-h-0 flex-1 bg-white"
+      title={t("panel.editor.preview")}
+      data-html-preview
+    />
   );
 }
 

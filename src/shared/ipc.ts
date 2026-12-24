@@ -24,6 +24,8 @@ import type { SearchHit } from "./transcript-search";
 import type { WorkspaceModel } from "./workspace-model";
 import type { PricingEntry, UsageFilter, UsageSummary } from "./usage";
 
+export const HTML_PREVIEW_PARTITION = "sudal-html-preview";
+
 export type Provider = "claude" | "codex" | "agy";
 export const PROVIDERS: Provider[] = ["claude", "codex", "agy"];
 
@@ -318,6 +320,8 @@ export const IPC = {
   snippetsChanged: "snippets:changed",
   gitDraftMessage: "git:draft-message",
   fileRead: "file:read",
+  htmlPreview: "file:html-preview",
+  releaseHtmlPreview: "file:release-html-preview",
   fileWrite: "file:write",
   fileCreate: "file:create",
   lspStatus: "lsp:status",
@@ -1059,6 +1063,8 @@ export interface SudalApi {
   files: {
     /** 절대 경로 또는 cwd 기준 상대 경로의 파일을 읽는다 (현재 내용 + HEAD 내용). */
     read(cwd: string, path: string): Promise<FileViewDto>;
+    previewHtml(cwd: string, path: string, text: string): Promise<string>;
+    releaseHtmlPreview(url: string): void;
     /**
      * 파일을 저장한다. expectedMtimeMs 가 있고 디스크의 mtime 이 다르면(밖에서 바뀜) force 없이는 conflict 로 거부한다.
      */

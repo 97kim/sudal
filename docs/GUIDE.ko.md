@@ -204,6 +204,10 @@ Claude 와 Codex 는 서로의 세션을 이어받지 못한다. 그래서 전�
 채팅과 같은 렌더러에 문서용 스타일(`.md-doc` — 큰 제목과 구분선, 780px 읽기 폭, 줄무늬 표)을 입힌 미리보기가 먼저 뜨고 헤더의 "편집" 으로 전환한다(편집 중인 내용이 그대로 미리보기에 반영, 에디터는 숨겨만 둬 undo 유지). Read 툴카드의 경로를 누르면 그 호출의 `offset`/`limit` 줄 범위를
 선택하고 가운데로 스크롤한 채 연다(이미 열려 있어도 이동만 한다).
 
+**HTML 파일**(`.html`, `.htm`, `.xhtml`)은 같은 탭에서 미리보기로 열린다. **편집**에서 코드를 수정한 뒤 **미리보기**로 돌아오면 저장 전 내용도 보인다.
+특정 줄을 가리키는 링크는 편집 화면에서 바로 그 줄을 선택한다. 미리보기는 앱과 인앱 브라우저에서 분리한 임시 세션에서 실행한다.
+저장소 안의 CSS·이미지·스크립트는 불러올 수 있지만 외부 리소스와 페이지 이동은 차단한다. 외부 리소스나 링크가 필요하면 파일을 저장하고 **인앱 브라우저에서 보기**를 누른다.
+
 **언어 서버**: 서버 명세는 `src/shared/lsp-servers.ts` 에 있다 — TypeScript/JavaScript(`typescript-language-server --stdio`, `.ts/.tsx/.js/.jsx/.mjs/.cjs`)와
 Python(`pyright-langserver --stdio`, `.py/.pyi`). 새 언어는 명세 항목 하나로 늘린다(실행 파일·인자·확장자·설치 안내). 담당 파일을 열면 (서버, 저장소 루트)마다 프로세스를 하나 띄워
 (`src/main/lsp.ts`, Content-Length 프레임을 IPC 로 중계) CodeMirror 의 `@codemirror/lsp-client` 가 붙는다(`src/renderer/src/lsp-client.ts`).

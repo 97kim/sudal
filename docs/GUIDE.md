@@ -202,6 +202,10 @@ passed by main as a data URL, and the editor shows a preview on a checkerboard (
 rendered by the same renderer as the chat with document styling (`.md-doc`: large headings and dividers, a 780px reading width, striped tables), and you switch with "Edit" in the header (what you're editing is reflected in the preview as is, and the editor is only hidden so undo stays). Clicking the path of a Read tool card
 selects that call's `offset`/`limit` line range and opens it scrolled to the center (if it's already open, it just moves).
 
+**HTML files** (`.html`, `.htm`, `.xhtml`) open in Preview in the file tab. Choose **Edit** to change the code, then **Preview** to see unsaved changes.
+Links to specific lines open the editor with those lines selected. The preview runs in a temporary session isolated from the app and the in-app browser.
+It loads local styles, images and scripts from the project and blocks external resources and page navigation. To load external resources or follow links, save the file and choose **View in in-app browser**.
+
 **Language servers**: The server specs are in `src/shared/lsp-servers.ts`: TypeScript/JavaScript (`typescript-language-server --stdio`, `.ts/.tsx/.js/.jsx/.mjs/.cjs`) and
 Python (`pyright-langserver --stdio`, `.py/.pyi`). A new language is added with one spec entry (executable, arguments, extensions, install notes). When you open a file a server handles, one process starts per (server, repository root)
 (`src/main/lsp.ts`, relaying Content-Length frames over IPC), and CodeMirror's `@codemirror/lsp-client` attaches to it (`src/renderer/src/lsp-client.ts`).
