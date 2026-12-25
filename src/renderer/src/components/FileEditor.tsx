@@ -7,6 +7,7 @@ import { formatCodeAttachment } from "@shared/attachments";
 import { CodeEditor } from "./CodeEditor";
 import { buildDiff } from "./FileViewer";
 import { Icon } from "./Icon";
+import { ImagePreview } from "./ImagePreview";
 import { fileUri, getLspClient, lspTarget, onLspClientLost } from "../lsp-client";
 import { getEditorDraft, setEditorDraft } from "../editor-tabs";
 import { Markdown } from "./Markdown";
@@ -424,48 +425,6 @@ function HtmlPreview({ cwd, path, text }: { cwd: string; path: string; text: str
       title={t("panel.editor.preview")}
       data-html-preview
     />
-  );
-}
-
-/** 이미지 파일: 체크무늬 위에 맞춤/원본 크기로 보여 준다. 편집은 없다. */
-function ImagePreview({ src, mime, size }: { src: string; mime: string; size: number }) {
-  const { t } = useTranslation();
-  const [dims, setDims] = useState<{ w: number; h: number } | null>(null);
-  const [fit, setFit] = useState(true);
-  const kb = size < 1024 * 1024 ? `${(size / 1024).toFixed(1)} KB` : `${(size / 1024 / 1024).toFixed(2)} MB`;
-  return (
-    <div className="flex h-full min-h-0 flex-col" data-image-preview>
-      <div className="mono flex items-center gap-3 border-b border-line px-3 py-1 text-[10.5px] text-muted">
-        <span>{mime}</span>
-        {dims && (
-          <span data-image-dims>
-            {dims.w} × {dims.h}
-          </span>
-        )}
-        <span>{kb}</span>
-        <button onClick={() => setFit((f) => !f)} className="ml-auto rounded border border-line px-1.5 py-0.5 hover:bg-panel-2 hover:text-fg" data-image-fit>
-          {fit ? t("panel.editor.actualSize") : t("panel.editor.fitToScreen")}
-        </button>
-      </div>
-      <div
-        className={`min-h-0 flex-1 overflow-auto ${fit ? "flex items-center justify-center" : ""}`}
-        style={{
-          backgroundImage:
-            "linear-gradient(45deg, var(--color-line) 25%, transparent 25%), linear-gradient(-45deg, var(--color-line) 25%, transparent 25%), linear-gradient(45deg, transparent 75%, var(--color-line) 75%), linear-gradient(-45deg, transparent 75%, var(--color-line) 75%)",
-          backgroundSize: "16px 16px",
-          backgroundPosition: "0 0, 0 8px, 8px -8px, -8px 0",
-        }}
-      >
-        <img
-          src={src}
-          alt=""
-          draggable={false}
-          onLoad={(e) => setDims({ w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight })}
-          className={fit ? "max-h-full max-w-full object-contain p-4" : "block p-4"}
-          style={fit ? undefined : { maxWidth: "none" }}
-        />
-      </div>
-    </div>
   );
 }
 

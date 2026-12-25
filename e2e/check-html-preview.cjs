@@ -34,6 +34,88 @@ async function checkWebRTC(preview) {
   }
 }
 
+// SVGs use the ordinary image viewer, with an independent zoom for each file.
+async function checkImageZoom(page, active) {
+  const viewer = active.locator('[data-image-preview]');
+  const viewport = viewer.locator('[data-image-viewport]');
+  const zoom = viewer.locator('[data-image-zoom]');
+  const fit = viewer.locator('[data-image-fit]');
+  await viewer.locator('[data-image-dims]').waitFor();
+  const image = await viewer.locator('img').elementHandle();
+  const bounds = () => image.boundingBox();
+  // Fractional display scaling can report 2399.99997 for a 2400px image.
+  const expectWidth = async w => {
+    const { width } = await bounds();
+    assert.ok(Math.abs(width - w) < 1, `expected width ${w}, got ${width}`);
+  };
+  const original = await bounds();
+  assert.ok(original.width < 2400 && original.width > 100);
+  await fit.click();
+  assert.equal(await zoom.textContent(), '100%');
+  await expectWidth(2400);
+  await viewer.locator('[data-image-zoom-in]').click();
+  await expectWidth(3000);
+  await viewer.locator('[data-image-zoom-out]').click();
+  await expectWidth(2400);
+  await page.keyboard.press('-');
+  assert.equal(await zoom.textContent(), '90%', 'keyboard zoom after using the toolbar');
+  await page.keyboard.press('0');
+  await expectWidth(2400);
+
+  const box = await viewport.boundingBox();
+  const x = Math.round(box.x + box.width * 0.65);
+  const y = Math.round(box.y + box.height * 0.4);
+  const cdp = await page.context().newCDPSession(page);
+  try {
+    await cdp.send('Input.synthesizePinchGesture', { x, y, scaleFactor: 1.25, gestureSourceType: 'mouse' });
+    await viewer.getByText('125%', { exact: true }).waitFor();
+    await expectWidth(3000);
+  } finally {
+    await cdp.detach();
+  }
+  await viewer.locator('[data-image-zoom-in]').click();
+  assert.equal(await zoom.textContent(), '150%');
+  await zoom.click();
+  const wheel = opts => viewport.evaluate((el, init) => el.dispatchEvent(
+    new WheelEvent('wheel', { bubbles: true, cancelable: true, ...init })), opts);
+  assert.ok(await wheel({ deltaX: 100, deltaY: 2 }), 'horizontal swipe should scroll');
+  assert.equal(await wheel({ ctrlKey: true, deltaY: -120 }), false);
+  await viewer.getByText('127%', { exact: true }).waitFor();
+  await zoom.click();
+  const before = await bounds();
+  await page.mouse.move(x, y);
+  await page.mouse.wheel(0, -120);
+  await page.waitForFunction(img => img.clientWidth > 2400, image);
+  const after = await bounds();
+  assert.ok(Math.abs((x - before.x) / before.width - (x - after.x) / after.width) < 0.001);
+  assert.ok(Math.abs((y - before.y) / before.height - (y - after.y) / after.height) < 0.001);
+  await page.mouse.down();
+  await page.mouse.move(x + 60, y + 45, { steps: 4 });
+  await page.mouse.up();
+  const panned = await bounds();
+  assert.ok(Math.abs(panned.x - after.x - 60) < 2 && Math.abs(panned.y - after.y - 45) < 2);
+  await zoom.click();
+  await expectWidth(2400);
+  await fit.click();
+  await expectWidth(original.width);
+  assert.deepEqual(await viewport.evaluate(el => [el.scrollLeft, el.scrollTop]), [0, 0]);
+  await viewport.press('0');
+  await expectWidth(2400);
+  await viewport.press('-');
+  assert.equal(await zoom.textContent(), '90%');
+  await viewport.press('=');
+  assert.equal(await zoom.textContent(), '100%');
+  await page.mouse.dblclick(x, y);
+  await expectWidth(original.width);
+
+  const maximize = page.locator('[data-editor-maximize]');
+  await maximize.click();
+  await page.waitForFunction(([img, w]) => img.getBoundingClientRect().width > w, [image, original.width]);
+  await zoom.click();
+  await maximize.click();
+  await expectWidth(2400);
+}
+
 (async () => {
   const repo = path.resolve(__dirname, '..');
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'sudal-html-e2e-'));
@@ -237,19 +319,48 @@ async function checkWebRTC(preview) {
     assert.equal((await read()).title, 'XML heading');
     const recoveredUrl = await preview.evaluate(v => v.getURL());
     const svg = path.join(project, 'image.svg');
-    fs.writeFileSync(svg, '<svg xmlns="http://www.w3.org/2000/svg" />');
+    fs.writeFileSync(svg, '<svg xmlns="http://www.w3.org/2000/svg" width="2400" height="1600"><rect width="100%" height="100%" fill="#47868a"/></svg>');
     await open(svg);
-    await active.locator('[data-image-preview]').waitFor();
+    await checkImageZoom(page, active);
     assert.ok(await active.locator('[data-open-in-browser]').isVisible());
     assert.equal(await preview.count(), 0);
     assert.ok(await app.evaluate((_, url) => globalThis.released.includes(url), recoveredUrl));
+    const scroll = () => active.locator('[data-image-viewport]').evaluate(el => [el.scrollLeft, el.scrollTop]);
+    await active.locator('[data-image-viewport]').evaluate(el => el.scrollTo(320, 416));
+    const position = await scroll();
+    assert.ok(position.every(v => v > 0));
+    const png = path.join(project, 'logo.png');
+    fs.copyFileSync(path.join(repo, 'sudal-logo.png'), png);
+    await open(png);
+    await active.locator('[data-image-dims]').waitFor();
+    await active.locator('[data-image-zoom]').click();
+    await active.locator('[data-image-zoom-in]').click();
+    assert.equal(await active.locator('[data-image-zoom]').textContent(), '125%');
+    await open(svg);
+    assert.equal(await active.locator('[data-image-zoom]').textContent(), '100%');
+    assert.deepEqual(await scroll(), position, 'each image keeps its scroll position');
+    await open(png);
+    assert.equal(await active.locator('[data-image-zoom]').textContent(), '125%');
+    const auto = path.join(project, 'auto.svg');
+    fs.writeFileSync(auto, '<svg xmlns="http://www.w3.org/2000/svg"><rect width="100%" height="100%"/></svg>');
+    await open(auto);
+    await active.locator('[data-image-dims]').waitFor();
+    assert.ok(await active.locator('[data-image-preview] img').isVisible());
+    assert.ok(await active.locator('[data-image-fit]').isDisabled());
+    await active.locator('[data-image-zoom-in]').click();
+    assert.equal(await active.locator('[data-image-zoom]').textContent(), '125%');
+    const corrupt = path.join(project, 'broken.png');
+    fs.writeFileSync(corrupt, 'invalid PNG');
+    await open(corrupt);
+    await active.locator('[data-image-preview] [role="status"]').waitFor();
+    assert.ok(await active.locator('[data-image-zoom-in]').isDisabled());
     await open(xhtml);
     assert.equal((await read()).title, 'XML heading');
     const closingUrl = await preview.evaluate(v => v.getURL());
     await page.locator('[data-editor-tab][data-active] [data-editor-tab-close]').click();
     await preview.waitFor({ state: 'detached' });
     assert.ok(await app.evaluate((_, url) => globalThis.released.includes(url), closingUrl));
-    console.log('HTML/XHTML preview, isolation, draft, reveal, undo, recovery, browser tab, Markdown and SVG: passed');
+    console.log('HTML/XHTML preview, isolation, draft, reveal, undo, recovery, browser tab, Markdown and image zoom: passed');
   } finally {
     await app?.close();
     fs.rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
