@@ -67,6 +67,7 @@ import { setAgySessionIdleMs, type AgyRuntime } from "./agy-adapter";
 import { setCodexHookDir } from "./codex-lang-hooks";
 import { CodexPredictions, generateCodexPrediction } from "./codex-prediction";
 import { Dictation } from "./dictation";
+import { isDictationModel } from "@shared/dictation";
 import { buildReviewPrompt, validateReviewRequest, reviewPermissionDecision, reviewScopeParams, reviewTabTitle } from "@shared/cross-review";
 import { handoffBriefPrompt, handoffNotePermission, NOTE_FILE } from "@shared/handoff";
 import { lastReplyText } from "@shared/session-state";
@@ -1726,6 +1727,7 @@ function appSettings(): AppSettingsDto {
     maxConcurrent: clamp(raw.maxConcurrent, MAX_CONCURRENT_MIN, MAX_CONCURRENT_MAX, Number(process.env.SUDAL_MAX_CONCURRENT) || MAX_CONCURRENT_DEFAULT),
     notifyOnDone: isNotifyOnDone(raw.notifyOnDone) ? raw.notifyOnDone : NOTIFY_ON_DONE_DEFAULT,
     codexComposerPredictions: raw.codexComposerPredictions === true,
+    dictationModel: isDictationModel(raw.dictationModel) ? raw.dictationModel : dictation.defaultModel,
     newTabPolicy: isNewTabPolicy(raw.newTabPolicy) ? raw.newTabPolicy : "inherit",
     newTabModel: { claude: modelSetting(raw.newTabModel?.claude), codex: modelSetting(raw.newTabModel?.codex), agy: modelSetting(raw.newTabModel?.agy) },
     otter: raw.otter === true,
@@ -2372,12 +2374,21 @@ function configureChatPermissions() {
 function registerIpc() {
   const isMainFrame = (event: Electron.IpcMainInvokeEvent | Electron.IpcMainEvent) =>
     event.sender === liveMainWindow()?.webContents && event.senderFrame === event.sender.mainFrame;
-  ipcMain.handle(IPC.dictationStatus, e => isMainFrame(e) ? dictation.status() : "unsupported");
-  ipcMain.handle(IPC.dictationDownload, (e, id: string) => isMainFrame(e) && dictation.download(id, percent => {
+  ipcMain.handle(IPC.dictationStatus, async e => {
+    if (!isMainFrame(e)) return { model: dictation.defaultModel, status: "unsupported" };
+    const { dictationModel } = store.loadSettings<Partial<AppSettingsDto>>({});
+    return dictation.selection(dictationModel);
+  });
+  ipcMain.handle(IPC.dictationDownload, (e, id: string, model) => isMainFrame(e) && dictation.download(id, percent => {
     if (!e.sender.isDestroyed()) e.sender.send(IPC.dictationProgress, id, percent);
-  }));
-  ipcMain.handle(IPC.dictationTranscribe, (e, id, pcm, language) =>
-    isMainFrame(e) ? dictation.transcribe(id, pcm, language) : { error: "failed" });
+  }, model));
+  ipcMain.handle(IPC.dictationInitialize, (e, id, model) =>
+    isMainFrame(e) ? dictation.initialize(id, model) : "failed");
+  ipcMain.on(IPC.dictationPrepare, (e, id, model) => {
+    if (isMainFrame(e)) void dictation.prepare(id, model);
+  });
+  ipcMain.handle(IPC.dictationTranscribe, (e, id, pcm, language, model) =>
+    isMainFrame(e) ? dictation.transcribe(id, pcm, language, model) : { error: "failed" });
   ipcMain.on(IPC.dictationCancel, (e, id) => {
     if (isMainFrame(e) && typeof id === "string") dictation.cancel(id);
   });
@@ -2615,6 +2626,10 @@ function registerIpc() {
       if (!next.keepBrowserLogin) forgetSessionCookies(app.getPath("userData"));
     }
     if (patch.mobileAccess !== undefined) next.mobileAccess = patch.mobileAccess === true;
+    if (patch.dictationModel !== undefined) {
+      if (!isDictationModel(patch.dictationModel)) throw new Error(mt("main.error.badArgs"));
+      next.dictationModel = patch.dictationModel;
+    }
     if (patch.codexComposerPredictions !== undefined) next.codexComposerPredictions = patch.codexComposerPredictions === true;
     if (patch.notifyOnDone !== undefined) {
       if (!isNotifyOnDone(patch.notifyOnDone)) throw new Error(mt("main.error.badNotifySetting"));

@@ -55,6 +55,15 @@ export const settings = {
       dark: { label: "어둡게", hint: "항상 어두운 배경." },
     },
   },
+  dictationModel: {
+    title: "음성 인식 모델",
+    description: "음성은 이 기기에서 처리합니다. 새 모델은 채팅에서 마이크를 누른 뒤 다운로드할 수 있습니다. 이미 받은 모델은 다시 사용할 수 있습니다.",
+    options: {
+      small: "기존 모델 · 용량이 가장 작아요",
+      balanced: "속도와 정확도의 균형",
+      turbo: "정확도 우선 · 시간이 더 걸려요",
+    },
+  },
   codexComposerPredictions: {
     title: "Codex 다음 메시지 추천",
     description: "기본 OpenAI 연결을 쓰는 Codex에서 응답이 끝나면 최근 요청과 답변 일부를 별도 호출로 보내 추천을 만듭니다. 호출은 Codex 사용량에 반영될 수 있습니다.",

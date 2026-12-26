@@ -1,5 +1,5 @@
 // Run after build. Web Audio provides a virtual microphone, never a hardware device.
-// Optional: pass a local Whisper model and a Korean WAV to exercise the native recognizer.
+// Optional: pass a local Whisper model (original ggml filename) and a Korean WAV.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -10,6 +10,13 @@ const { _electron } = require('playwright-core');
 (async () => {
   const [model, wav] = process.argv.slice(2);
   assert.equal(Boolean(model), Boolean(wav), 'Pass both a model and a WAV, or neither');
+  const models = {
+    small: ['ggml-small-q5_1.bin', 'Whisper Small Q5', 190],
+    balanced: ['ggml-small-q8_0.bin', 'Whisper Small Q8', 264],
+    turbo: ['ggml-large-v3-turbo-q5_0.bin', 'Whisper Large v3 Turbo', 574],
+  };
+  const modelId = model ? Object.keys(models).find(id => models[id][0] === path.basename(model)) : 'turbo';
+  assert.ok(modelId, 'Unknown model filename');
   const repo = path.resolve(__dirname, '..');
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'sudal-dictation-'));
   const home = path.join(profile, 'home');
@@ -37,6 +44,18 @@ const { _electron } = require('playwright-core');
     });
     globalThis.sends = 0;
     globalThis.calls = [];
+    globalThis.preparations = [];
+    globalThis.cancellations = [];
+    globalThis.downloads = [];
+    globalThis.initializations = [];
+    const pending = new Map();
+    ipcMain.on('dictation:prepare', (_, id, model) => globalThis.preparations.push({ id, model }));
+    ipcMain.on('dictation:cancel', (_, id) => {
+      globalThis.cancellations.push(id);
+      pending.get(id)?.(false);
+    });
+    const pause = id => new Promise(resolve => pending.set(id, resolve)).finally(() => pending.delete(id));
+    globalThis.complete = (id, ok) => pending.get(id)(ok);
     globalThis.answers = [];
     globalThis.aborts = [];
     const handle = ipcMain.handle.bind(ipcMain);
@@ -48,15 +67,28 @@ const { _electron } = require('playwright-core');
       if (channel === 'chat:abort') return handle(channel, (_, tab) => { globalThis.aborts.push(tab); return true; });
       if (channel === 'chat:send') return handle(channel, () => { globalThis.sends++; return { ok: true }; });
       if (!${Boolean(model)}) {
-        if (channel === 'dictation:status') return handle(channel, () => globalThis.ready ? 'ready' : 'missing');
-        if (channel === 'dictation:download') return handle(channel, async (e, id) => {
+        if (channel === 'dictation:status') return handle(channel, async e => {
+          const { model } = await fn(e);
+          const status = globalThis.ready === model ? 'ready' : globalThis.installed === model ? 'needsSetup' : 'missing';
+          return { model, status };
+        });
+        if (channel === 'dictation:download') return handle(channel, async (e, id, model) => {
+          globalThis.downloads.push(id);
           e.sender.send('dictation:progress', id, 50);
-          await new Promise(resolve => { globalThis.finishDownload = resolve; });
-          globalThis.ready = true;
+          if (!await pause(id)) return false;
+          globalThis.installed = model;
+          e.sender.send('dictation:progress', id, 100);
           return true;
         });
-        if (channel === 'dictation:transcribe') return handle(channel, async (_, id, pcm, language) => {
-          globalThis.calls.push({ id, bytes: pcm.byteLength, language });
+        if (channel === 'dictation:initialize') return handle(channel, async (_, id, model) => {
+          globalThis.initializations.push(id);
+          if (!await pause(id)) return 'failed';
+          if (globalThis.installed !== model) return 'missing';
+          globalThis.ready = model;
+          return 'ready';
+        });
+        if (channel === 'dictation:transcribe') return handle(channel, async (_, id, pcm, language, model) => {
+          globalThis.calls.push({ id, bytes: pcm.byteLength, language, model });
           if (globalThis.delay) await new Promise(resolve => { globalThis.resume = resolve; });
           return { text: '음성 입력' };
         });
@@ -70,6 +102,13 @@ const { _electron } = require('playwright-core');
   delete env.ELECTRON_RENDERER_URL;
   let app, page;
   try {
+    // An older installation has Small Q5 on disk but no model preference in settings.
+    const legacy = modelId === 'small';
+    const localFile = path.join(profile, 'dictation', models[modelId][0]);
+    if (legacy) {
+      fs.mkdirSync(path.dirname(localFile));
+      fs.copyFileSync(model, localFile);
+    }
     app = await _electron.launch({ args: [bootstrap], cwd: repo, env });
     page = await app.firstWindow();
     const errors = [];
@@ -82,6 +121,24 @@ const { _electron } = require('playwright-core');
     const finish = composer.locator('[data-dictation-finish]');
     const phase = kind => composer.locator('[data-dictation="' + kind + '"]').waitFor();
     const idle = () => composer.locator('[data-dictation]').waitFor({ state: 'detached', timeout: 30000 });
+    // The recording UI can render before the main process receives a one-way IPC event.
+    const waitForMain = async (read, arg) => {
+      const deadline = Date.now() + 10000;
+      do {
+        const value = await app.evaluate(read, arg);
+        if (value) return value;
+        await page.waitForTimeout(25);
+      } while (Date.now() < deadline);
+      assert.fail('Timed out waiting for IPC: ' + read);
+    };
+    let recordings = 0;
+    const recording = async () => {
+      await phase('recording');
+      return waitForMain((_, i) => globalThis.preparations[i], recordings++);
+    };
+    const cancelled = id => waitForMain((_, key) => globalThis.cancellations.includes(key), id);
+    const initializationAt = index => waitForMain((_, i) => globalThis.initializations[i], index);
+    const complete = (id, ok) => app.evaluate((_, args) => globalThis.complete(...args), [id, ok]);
     const switchTo = async id => {
       await page.locator('[data-sidebar] [data-session="' + id + '"]').click();
       await page.locator('[data-composer-tab="' + id + '"]').waitFor();
@@ -110,17 +167,61 @@ const { _electron } = require('playwright-core');
       };
     }, wav ? fs.readFileSync(wav).toString('base64') : '');
     const released = () => page.evaluate(() => window.micTracks.every(t => t.readyState === 'ended'));
+    const chooseModel = async id => {
+      await page.locator('nav button[title="설정"]').click();
+      const card = page.locator('[data-setting="dictation-model"]');
+      const choices = card.locator('input');
+      await card.waitFor();
+      assert.equal(await choices.count(), 3);
+      for (const [, name, mb] of Object.values(models)) {
+        assert.ok((await card.innerText()).includes(name));
+        assert.ok((await card.innerText()).includes(mb + ' MB'));
+      }
+      const selector = 'input[value="' + id + '"]';
+      await card.locator(selector).click();
+      await card.locator(selector + ':checked').waitFor();
+      await page.waitForFunction(async key => (await window.sudal.app.getSettings()).dictationModel === key, id);
+      assert.equal(JSON.parse(fs.readFileSync(path.join(profile, 'settings.json'))).dictationModel, id);
+      await page.locator('nav button[title="채팅"]').click();
+      await switchTo('tab-a');
+    };
+    const initial = legacy ? 'small' : 'balanced';
+    const selection = () => page.evaluate(async () => (await window.sudal.app.getSettings()).dictationModel);
+    assert.equal(await selection(), initial);
+    await assert.rejects(page.evaluate(() => window.sudal.app.setSettings({ dictationModel: '../unknown' })));
+    assert.equal(await selection(), initial);
+    if (legacy) {
+      assert.deepEqual(await page.evaluate(() => window.sudal.dictation.status()), { model: 'small', status: 'ready' });
+      // Move only the test copy out of the way to exercise the install prompt too.
+      fs.renameSync(localFile, path.join(profile, 'legacy.bin'));
+    }
+    await chooseModel(legacy ? 'balanced' : 'small');
+    await chooseModel(modelId);
     const draft = '첫 문장. 여기를 바꾸세요. 끝.';
     await input.fill(draft);
     await start.click();
     await phase('setup');
+    assert.ok((await composer.innerText()).includes(models[modelId][1]));
+    assert.ok((await composer.innerText()).includes(models[modelId][2] + 'MB'));
     assert.equal(await page.evaluate(() => window.micTracks.length), 0);
+    const download = composer.locator('[data-dictation-download]');
     if (model) {
-      await cancel.click();
-      fs.mkdirSync(path.join(profile, 'dictation'));
-      fs.copyFileSync(model, path.join(profile, 'dictation', 'ggml-small-q5_1.bin'));
+      fs.mkdirSync(path.dirname(localFile), { recursive: true });
+      if (legacy) fs.renameSync(path.join(profile, 'legacy.bin'), localFile);
+      else fs.copyFileSync(model, localFile);
+      // A verified local file exercises the whole setup flow without a network request.
+      assert.deepEqual(await page.evaluate(() => window.sudal.dictation.status()), { model: modelId, status: 'ready' });
+      await download.click();
+      await composer.locator('[data-dictation="ready"]').waitFor({ timeout: 70000 });
     } else {
-      await composer.locator('[data-dictation-download]').click();
+      await download.click();
+      await composer.getByText(/50%/).waitFor();
+      const interrupted = await waitForMain(() => globalThis.downloads[0]);
+      await switchTo('tab-b');
+      await cancelled(interrupted);
+      await switchTo('tab-a');
+      await start.click();
+      await download.click();
       await phase('download');
       await input.fill('/');
       const commands = composer.locator('[role="listbox"]');
@@ -129,14 +230,46 @@ const { _electron } = require('playwright-core');
       await commands.waitFor({ state: 'hidden' });
       await phase('download');
       await input.fill(draft);
-      await app.evaluate(() => globalThis.finishDownload());
-      await phase('ready');
+      const transfer = await waitForMain(() => globalThis.downloads[1]);
+      await complete(transfer, true);
+      await composer.getByText(/준비 중/).waitFor();
       assert.equal(await page.evaluate(() => window.micTracks.length), 0);
+      assert.equal(await initializationAt(0), transfer);
+      await complete(transfer, false);
+      await phase('error');
+      assert.match(await composer.locator('[role="alert"]').innerText(), /불러오지 못했습니다/);
+      await composer.locator('[data-dictation-retry-init]').click();
+      const setup = await initializationAt(1);
+      await chooseModel('balanced');
+      await cancelled(setup);
+      await start.click();
+      await phase('setup');
+      assert.ok((await composer.innerText()).includes(models.balanced[1]));
+      await cancel.click();
+      await chooseModel(modelId);
+      await start.click();
+      // If the local file disappears, offer the download without starting it automatically.
+      const retry = await initializationAt(2);
+      await app.evaluate(() => { globalThis.installed = null; });
+      await complete(retry, true);
+      await phase('setup');
+      await download.waitFor();
+      assert.equal(await app.evaluate(() => globalThis.downloads.length), 2, 'retry must not download');
+      await app.evaluate((_, id) => { globalThis.installed = id; }, modelId);
+      await start.click();
+      await complete(await initializationAt(3), true);
+      await phase('ready');
+      assert.equal(await app.evaluate(() => globalThis.ready), modelId);
+      assert.equal(await app.evaluate(() => globalThis.downloads.length), 2, 'only initialization should be retried');
     }
+    assert.equal(await page.evaluate(() => window.micTracks.length), 0);
+    assert.deepEqual(await app.evaluate(() => globalThis.preparations), []);
     await input.evaluate(el => el.setSelectionRange(el.value.indexOf('여기'), el.value.indexOf(' 끝.')));
     await start.click();
-    await phase('recording');
+    const preparation = await recording();
+    assert.equal(preparation.model, modelId);
     assert.ok(await input.evaluate(el => el.readOnly));
+    assert.equal(await composer.locator('select').evaluate(el => getComputedStyle(el).textAlignLast), 'center');
     assert.match(await composer.innerText(), /2:00/);
     assert.doesNotMatch(await composer.innerText(), /전송/);
     if (wav) await page.evaluate(() => window.ended);
@@ -154,6 +287,8 @@ const { _electron } = require('playwright-core');
       assert.equal(result, '첫 문장. 음성 입력 끝.');
       const [call] = await app.evaluate(() => globalThis.calls);
       assert.equal(call.language, 'ko');
+      assert.equal(call.model, modelId);
+      assert.equal(call.id, preparation.id);
       assert.ok(call.bytes > 6000 && call.bytes < 64000);
     }
     assert.ok(await released());
@@ -161,22 +296,25 @@ const { _electron } = require('playwright-core');
     await input.press('ControlOrMeta+z');
     assert.equal(await input.inputValue(), draft);
     await input.press('ControlOrMeta+Shift+m');
-    await phase('recording');
+    const shortcutRecording = await recording();
     await input.press('Escape');
     await idle();
+    await cancelled(shortcutRecording.id);
     assert.equal(await input.inputValue(), draft);
     assert.ok(await released());
 
     await start.click();
-    await phase('recording');
+    const beforeBlur = await recording();
     await page.evaluate(() => window.dispatchEvent(new Event('blur')));
     await idle();
+    await cancelled(beforeBlur.id);
     assert.ok(await released());
     assert.equal(await input.inputValue(), draft);
     await start.click();
-    await phase('recording');
+    const disconnected = await recording();
     await page.evaluate(() => window.micTracks.at(-1).dispatchEvent(new Event('ended')));
     await phase('error');
+    await cancelled(disconnected.id);
     assert.ok(await released());
     await cancel.click();
     await page.evaluate(() => { window.denied = true; });
@@ -192,8 +330,15 @@ const { _electron } = require('playwright-core');
     await page.waitForFunction(n => window.micTracks.length > n && window.micTracks.at(-1).readyState === 'ended', count);
     await page.evaluate(() => { window.hold = false; });
     await start.click();
-    await phase('recording');
+    const tabA = await recording();
     await switchTo('tab-b');
+    assert.ok(await released());
+    await start.click();
+    const tabB = await recording();
+    await cancelled(tabA.id);
+    await input.press('Escape');
+    await idle();
+    await cancelled(tabB.id);
     assert.ok(await released());
     assert.equal(await input.inputValue(), '');
     await switchTo('tab-a');
@@ -209,7 +354,7 @@ const { _electron } = require('playwright-core');
         await cdp.send('Input.imeSetComposition', { text: '녕', selectionStart: 1, selectionEnd: 1 });
         if (shortcut) await page.keyboard.press('ControlOrMeta+Shift+m');
         else await start.click();
-        await phase('recording');
+        await recording();
         assert.equal(await input.inputValue(), '안녕');
         assert.ok(await page.evaluate(() => window.committed));
         await input.evaluate(el => el.blur());
@@ -220,7 +365,7 @@ const { _electron } = require('playwright-core');
       await cdp.detach();
       await input.fill('이어서');
       await start.click();
-      await phase('recording');
+      await recording();
       await composer.locator('select').selectOption('auto');
       await page.waitForTimeout(350);
       await input.evaluate(el => el.blur());
@@ -232,15 +377,14 @@ const { _electron } = require('playwright-core');
         await input.fill(draft);
         await app.evaluate(() => { globalThis.delay = true; globalThis.resume = null; });
         await start.click();
-        await phase('recording');
+        await recording();
         assert.equal(await input.inputValue(), draft, 'restoring the original draft must survive re-rendering');
         assert.equal(await composer.locator('select').inputValue(), 'auto');
         await page.waitForTimeout(350);
         await finish.click();
         await phase('transcribing');
         await page.waitForFunction(() => !window.micTracks.some(t => t.readyState === 'live'));
-        for (let i = 0; i < 80 && !await app.evaluate(() => !!globalThis.resume); i++) await page.waitForTimeout(25);
-        assert.ok(await app.evaluate(() => !!globalThis.resume));
+        await waitForMain(() => !!globalThis.resume);
       };
       const resumeRecognition = () => app.evaluate(() => { globalThis.delay = false; globalThis.resume(); });
       await pauseRecognition();
@@ -288,7 +432,7 @@ const { _electron } = require('playwright-core');
       { tabId: 'tab-a', sequence: ++sequence, event: { ...event, ts: Date.now() } });
       await emit({ type: 'status', status: 'running' });
       await start.click();
-      await phase('recording');
+      await recording();
       await page.keyboard.down('Escape');
       await idle();
       await page.keyboard.down('Escape');
@@ -297,7 +441,7 @@ const { _electron } = require('playwright-core');
 
       await input.fill('승인 대기');
       await start.click();
-      await phase('recording');
+      await recording();
       await emit({ type: 'permission_request', requestId: 'demo', toolUseId: 'demo', tool: 'Read',
         canAlwaysAllow: false, input: { file_path: 'sample.txt' } });
       await emit({ type: 'status', status: 'waiting_permission' });
@@ -310,7 +454,7 @@ const { _electron } = require('playwright-core');
       assert.equal(await input.inputValue(), '승인 대기 음성 입력');
       assert.deepEqual(await app.evaluate(() => globalThis.answers), []);
       await start.click();
-      await phase('recording');
+      await recording();
       await prompt.locator('button').first().focus();
       await page.keyboard.press('Escape');
       await idle();
@@ -321,15 +465,15 @@ const { _electron } = require('playwright-core');
       await page.keyboard.press('Enter');
       assert.deepEqual(await app.evaluate(() => globalThis.answers), [{ tab: 'tab-a', id: 'demo', behavior: 'allow' }]);
     } else {
-      assert.deepEqual(await page.evaluate(() =>
-        window.sudal.dictation.transcribe('silence', new ArrayBuffer(32000), 'ko')), { error: 'silent' });
-      assert.deepEqual(await page.evaluate(async () => {
+      assert.deepEqual(await page.evaluate(id =>
+        window.sudal.dictation.transcribe('silence', new ArrayBuffer(32000), 'ko', id), modelId), { error: 'silent' });
+      assert.deepEqual(await page.evaluate(async id => {
         const api = window.sudal.dictation;
-        const pending = api.transcribe('cancel-worker', new Int16Array(16000 * 5).fill(1000).buffer, 'ko');
+        const pending = api.transcribe('cancel-worker', new Int16Array(16000 * 5).fill(1000).buffer, 'ko', id);
         await new Promise(resolve => setTimeout(resolve, 75));
         api.cancel('cancel-worker');
         return pending;
-      }), { error: 'failed' });
+      }, modelId), { error: 'failed' });
     }
     assert.equal(await app.evaluate(() => globalThis.sends), 0);
     assert.deepEqual(errors, []);
