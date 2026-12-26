@@ -97,6 +97,17 @@ use Codex status and settings APIs. Hooks and plugins currently support inspecti
 Terminal UI commands and other commands without an integration show an explanation and are not sent to the model. Features requiring a recent
 App Server report the need to update instead of pretending to support them through the legacy SDK execution path. Availability depends on the installed Codex version and account features.
 
+## Voice typing
+
+Click the **microphone** in the chat input or press **⌘⇧M** (**Ctrl+Shift+M** on Windows). The first time, choose **Download** to get the Whisper model (about 190 MB). Then choose **Start voice typing** and allow microphone access. Voice typing is available on Apple Silicon Macs running macOS 15 or later and on Windows x64.
+
+- While recording, choose Korean, English, or Auto-detect. Sudal remembers your choice.
+- Click **Insert** or press **Enter** to stop recording and insert the text at the cursor or replace your selection. After two minutes, recording stops and transcription starts automatically.
+- Press **Esc** or click **×** to cancel a recording. Switching tabs or leaving the app while recording also cancels it. To cancel a model download, click **×**.
+- If a permission request appears while recording, **Enter** and **Esc** still control voice typing. Click the buttons on the request to allow or deny it.
+
+Sudal processes audio on your device and discards the recording. The text stays in your draft. Review it, make any edits, and press **Enter** to send.
+
 ## Prompt snippets
 
 Save instructions you paste often under a name, and pull them up in the input box with `/name`. In the "/" palette, snippets come before slash commands, and

@@ -1214,6 +1214,7 @@ export function ChatView({
             </div>}
 
             <Composer
+              focused={focused && !editorMaximized}
               modelLabel={[headerModelLabel(config?.model, state.model), config?.effort].filter(Boolean).join(" · ")}
               modelButtonRef={modelButtonRef}
               modelPickerOpen={modelPicker}

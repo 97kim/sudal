@@ -156,6 +156,11 @@ node check-header2.cjs      # 원하는 스크립트
 CLI 를 붙일 때는 그 값을 준다(`SUDAL_USERDATA=$PWD/userdata`). 스크립트는 `playwright-core` 로 `connectOverCDP` 만 하므로
 브라우저를 내려받지 않는다. `userdata/`·`repo/`·스크린샷·로그는 만들어지는 것이라 추적하지 않는다.
 
+음성 입력은 `yarn build` 후 루트에서 `node e2e/check-dictation.cjs`로 검사한다. 임시 프로필과 Web Audio 가상 마이크를 사용해 실제 마이크나 모델 다운로드 없이 테스트한다.
+한글 조합 중 녹음 시작, 다운로드 중 명령 목록 닫기, 검색창 포커스 유지, 승인 요청과 녹음 단축키의 우선순위도 이 테스트에서 확인한다.
+`node e2e/check-dictation.cjs /path/to/ggml-small-q5_1.bin /path/to/ko.wav`로 실행하면 같은 테스트에서 실제 인식 모듈을 쓴다. 모델은 `src/main/dictation-model.ts`에서 지정한 파일, 음성은 “음성”이 들어 있는 한국어 문장을 사용한다.
+Mac에서 Windows 패키지를 빌드할 때는 `yarn install --frozen-lockfile`로 받은 Yarn 1 캐시에서 Windows용 모듈을 가져온다.
+
 스크립트는 한국어 화면의 글자로 요소를 찾는다. 새 userData 는 macOS 언어를 따라가므로, 한국어가 아닌 환경에서는 먼저
 `node set-language.cjs ko` 로 맞춘다(`en` 을 주면 영어 화면을 눈으로 볼 때 쓴다). 언어 전환 자체는 `check-i18n-switch.cjs` 가 본다.
 

@@ -74,7 +74,8 @@ function harness() {
     PROVIDERS: ["claude", "codex"], workspaces,
     cliDiscovery: () => ({ invalidate() {}, find: (provider: Provider) => find(provider) }),
     bootstrap() {}, registerIpc: () => { ipcReady = true; },
-    buildMenu() {}, watchBrowserNetwork() {}, lockBrowserPermissions() {}, watchBrowserDownloads() {}, watchBrowserConsole() {},
+    dictation: { cleanupInterruptedDownloads() {} },
+    buildMenu() {}, watchBrowserNetwork() {}, configureChatPermissions() {}, lockBrowserPermissions() {}, watchBrowserDownloads() {}, watchBrowserConsole() {},
     appSettings: () => ({ keepBrowserLogin: true }),
     session: { defaultSession: { protocol: { handle(scheme: string) { assert.equal(scheme, CHAT_ATTACHMENT_SCHEME); } } }, fromPartition() {} },
     CHAT_ATTACHMENT_SCHEME,
@@ -119,6 +120,50 @@ test("startup diagnostics ignore machine suspend and resume without delaying sta
   h.cookies.resolve(0);
   h.scan.resolve();
   await starting;
+});
+
+test("채팅 창 본문의 오디오만 마이크 권한을 요청하고 OS의 거부를 따른다", async () => {
+  const main = {};
+  const asked: string[] = [];
+  const details = { isMainFrame: true, mediaTypes: ["audio"] };
+  type Handler = (wc: object, permission: string, answer: (ok: boolean) => void, d: typeof details) => void;
+  type Check = (wc: object, permission: string, origin: string, d: { isMainFrame: boolean; mediaType: string }) => boolean;
+  let handler!: Handler;
+  let check!: Check;
+  let status = "denied";
+  const ctx = createContext({
+    process: { platform: "darwin" },
+    liveMainWindow: () => ({ webContents: main }),
+    session: { defaultSession: {
+      setPermissionCheckHandler(fn: Check) { check = fn; },
+      setPermissionRequestHandler(fn: Handler) { handler = fn; },
+    } },
+    systemPreferences: {
+      askForMediaAccess: async (kind: string) => { asked.push(kind); return true; },
+      getMediaAccessStatus: () => status,
+    },
+  });
+  runInContext(fn("configureChatPermissions") + "\nconfigureChatPermissions()", ctx);
+  const request = (wc: object, d = details) => new Promise<boolean>(resolve => handler(wc, "media", resolve, d));
+  const audio = { isMainFrame: true, mediaType: "audio" };
+  assert.equal(check(main, "media", "", audio), true);
+  assert.equal(check({}, "media", "", audio), false);
+  assert.equal(check(main, "media", "", { ...audio, isMainFrame: false }), false);
+  assert.equal(check(main, "media", "", { ...audio, mediaType: "video" }), false);
+  assert.equal(await request({}), false);
+  assert.equal(await request(main, { ...details, isMainFrame: false }), false);
+  assert.equal(await request(main, { ...details, mediaTypes: ["video"] }), false);
+  assert.equal(await request(main, { ...details, mediaTypes: ["audio", "video"] }), false);
+  assert.deepEqual(asked, []);
+  assert.equal(await request(main), true);
+  assert.deepEqual(asked, ["microphone"]);
+  ctx.process.platform = "win32";
+  assert.equal(await request(main), false);
+  status = "restricted";
+  assert.equal(await request(main), false);
+  status = "granted";
+  assert.equal(await request(main), true);
+  assert.deepEqual(asked, ["microphone"]);
 });
 
 test("Windows 알림 등록은 설치본과 개발 실행의 ID·이름을 분리하고 데이터 경로를 유지한다", () => {

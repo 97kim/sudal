@@ -16,6 +16,7 @@ export default defineConfig({
         input: {
           index: resolve(__dirname, "src/main/index.ts"),
           "search-index-worker": resolve(__dirname, "src/main/search-index-worker.ts"),
+          "dictation-worker": resolve(__dirname, "src/main/dictation-worker.ts"),
         },
       },
     },

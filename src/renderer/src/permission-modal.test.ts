@@ -12,17 +12,22 @@ function functionSource(file: string, name: string): string {
 }
 
 // 실제 승인 창의 effect와 키 리스너를 실행한다. DOM 렌더링·도구 실행 없이 배경 승인의 차단 여부를 검증한다.
-function harness(modalInitiallyOpen: boolean, paneFocused = true) {
+function harness(modalInitiallyOpen: boolean, paneFocused = true, dictating = false) {
   let modal = modalInitiallyOpen, focused = 0;
   const answers: string[] = [], effects: (() => void)[] = [];
-  let onKey!: (event: { key: string; target: { tagName: string }; preventDefault(): void }) => void;
+  class Element {
+    constructor(readonly tagName: string) {}
+    closest(selector: string) { return selector === "[data-permission-prompt]" ? this : null; }
+  }
+  let onKey!: (event: { key: string; target: Element; repeat: boolean; preventDefault(): void }) => void;
   const ctx = createContext({
+    Element,
     React: { createElement: () => null },
     useTranslation: () => ({ t: (key: string) => key, i18n: {} }),
     usePaneFocusRef: () => ({ current: paneFocused }),
     useRef: () => ({ current: { focus: () => { focused++; } } }),
     useEffect: (fn: () => void) => { effects.push(fn); },
-    document: { querySelector: () => modal ? {} : null },
+    document: { querySelector: (selector: string) => (selector === "[data-dictation-busy]" ? dictating : modal) ? {} : null },
     window: { addEventListener: (_key: string, fn: typeof onKey) => { onKey = fn; }, removeEventListener() {} },
     Preview: () => null, QuestionPrompt: () => null,
   });
@@ -33,7 +38,12 @@ function harness(modalInitiallyOpen: boolean, paneFocused = true) {
   return {
     answers, focused: () => focused,
     setModal: (value: boolean) => { modal = value; },
-    key: (key: string, tagName = "BUTTON") => onKey({ key, target: { tagName }, preventDefault() {} }),
+    setDictating: (value: boolean) => { dictating = value; },
+    key(key: string, tagName = "BUTTON", repeat = false) {
+      let prevented = false;
+      onKey({ key, target: new Element(tagName), repeat, preventDefault() { prevented = true; } });
+      return prevented;
+    },
   };
 }
 
@@ -60,4 +70,17 @@ test("포커스되지 않은 분할 칸의 승인 창은 기존처럼 키 입력
   assert.equal(h.focused(), 0);
   h.key("Enter"); h.key("Escape");
   assert.deepEqual(h.answers, []);
+});
+
+test("받아쓰기 중 도착한 승인 요청은 포커스와 키를 가져가지 않고 녹음 후 반복 입력도 무시한다", () => {
+  const h = harness(false, true, true);
+  assert.equal(h.focused(), 0);
+  assert.equal(h.key("Enter"), true, "포커스된 버튼의 기본 클릭도 차단한다");
+  h.key("Escape");
+  h.setDictating(false);
+  assert.equal(h.key("Enter", "BUTTON", true), true);
+  h.key("Escape", "BUTTON", true);
+  assert.deepEqual(h.answers, []);
+  h.key("Enter");
+  assert.deepEqual(h.answers, ["allow"]);
 });

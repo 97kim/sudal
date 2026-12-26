@@ -23,6 +23,7 @@ import {
   protocol,
   session,
   shell,
+  systemPreferences,
   webContents,
   type MenuItemConstructorOptions,
 } from "electron";
@@ -65,6 +66,7 @@ import { currentCodexBackgroundJobs, onCodexBackgroundJobsChanged, forkCodexThre
 import { setAgySessionIdleMs, type AgyRuntime } from "./agy-adapter";
 import { setCodexHookDir } from "./codex-lang-hooks";
 import { CodexPredictions, generateCodexPrediction } from "./codex-prediction";
+import { Dictation } from "./dictation";
 import { buildReviewPrompt, validateReviewRequest, reviewPermissionDecision, reviewScopeParams, reviewTabTitle } from "@shared/cross-review";
 import { handoffBriefPrompt, handoffNotePermission, NOTE_FILE } from "@shared/handoff";
 import { lastReplyText } from "@shared/session-state";
@@ -316,6 +318,7 @@ async function cliDiagnostics(): Promise<CliDiagnosticsDto> {
 // ===== Broadcast helpers =====
 
 let mainWindow: BrowserWindow | null = null;
+const dictation = new Dictation(app.getPath("userData"));
 const chatSequences = new Map<string, number>();
 let mainWindowReady = false;
 /** 살아 있는 메인 창. 닫은 뒤의 객체나 수달 창은 아니다. */
@@ -2340,7 +2343,44 @@ async function pickDirectoryRaw(
   return result.canceled ? null : (result.filePaths[0] ?? null);
 }
 
+function configureChatPermissions() {
+  // 웹뷰와 HTML 미리보기는 각자의 파티션에서 차단한다. 기본 세션에서도 채팅 창의
+  // 최상위 문서만 오디오를 요청할 수 있게 하고, 카메라와 다른 창의 녹음은 막는다.
+  const allowed = new Set(["clipboard-read", "clipboard-sanitized-write", "fullscreen", "notifications"]);
+  session.defaultSession.setPermissionCheckHandler((contents, permission, _origin, details) =>
+    permission === "media"
+      ? contents === liveMainWindow()?.webContents && details.isMainFrame && details.mediaType === "audio"
+      : allowed.has(permission));
+  session.defaultSession.setPermissionRequestHandler((contents, permission, callback, details) => {
+    if (permission !== "media") return callback(allowed.has(permission));
+    if (contents !== liveMainWindow()?.webContents || !details.isMainFrame ||
+        !("mediaTypes" in details) || details.mediaTypes?.length !== 1 || details.mediaTypes[0] !== "audio") {
+      return callback(false);
+    }
+    if (process.platform === "darwin") {
+      void systemPreferences.askForMediaAccess("microphone").then(
+        ok => callback(ok && contents === liveMainWindow()?.webContents),
+        () => callback(false),
+      );
+    } else if (process.platform === "win32") {
+      const status = systemPreferences.getMediaAccessStatus("microphone");
+      callback(status !== "denied" && status !== "restricted");
+    } else callback(false);
+  });
+}
+
 function registerIpc() {
+  const isMainFrame = (event: Electron.IpcMainInvokeEvent | Electron.IpcMainEvent) =>
+    event.sender === liveMainWindow()?.webContents && event.senderFrame === event.sender.mainFrame;
+  ipcMain.handle(IPC.dictationStatus, e => isMainFrame(e) ? dictation.status() : "unsupported");
+  ipcMain.handle(IPC.dictationDownload, (e, id: string) => isMainFrame(e) && dictation.download(id, percent => {
+    if (!e.sender.isDestroyed()) e.sender.send(IPC.dictationProgress, id, percent);
+  }));
+  ipcMain.handle(IPC.dictationTranscribe, (e, id, pcm, language) =>
+    isMainFrame(e) ? dictation.transcribe(id, pcm, language) : { error: "failed" });
+  ipcMain.on(IPC.dictationCancel, (e, id) => {
+    if (isMainFrame(e) && typeof id === "string") dictation.cancel(id);
+  });
   ipcMain.handle(IPC.harness, async (_event, tabId: string, action: HarnessAction) => {
     if (typeof tabId !== "string" || !workspaces.tab(tabId)?.open || !action || typeof action !== "object") throw new Error("Invalid harness request");
     const cwd = sessions.snapshot(tabId).cwd;
@@ -3824,6 +3864,7 @@ function createWindow(): BrowserWindow {
   // 메인 프레임이 실제로 새 문서로 바뀌었을 때만 준비를 푼다. did-start-navigation 은 will-navigate 로 막힌 이동에도 와서,
   // 화면과 리스너는 그대로인데 준비 신호가 다시 오지 않아 이후 요청이 대기열에 갇혔다.
   win.webContents.on("did-navigate", () => {
+    dictation.cancel();
     htmlPreviews.clear();
     codexPredictions.cancelActive();
     controlOpenReady = false;
@@ -3840,11 +3881,13 @@ function createWindow(): BrowserWindow {
     unresponsive = undefined;
   });
   win.webContents.on("render-process-gone", () => {
+    dictation.cancel();
     htmlPreviews.clear();
     unresponsive = undefined;
     codexPredictions.cancelActive();
   });
   win.on("closed", () => {
+    dictation.cancel();
     htmlPreviews.clear();
     codexPredictions.cancelActive();
   });
@@ -3910,6 +3953,7 @@ if (process.platform === "darwin" && process.env.SUDAL_E2E_MOCK_KEYCHAIN === "1"
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
+  void dictation.cleanupInterruptedDownloads();
   app.on("second-instance", () => {
     // 초기화 중의 요청은 곧 열릴 첫 창으로 처리한다.
     if (mainWindowReady) showMainWindow();
@@ -3946,6 +3990,7 @@ app.whenReady().then(async () => {
   buildMenu();
   // 브라우저 탭의 실패한 요청 수집 — webRequest 는 세션에 한 번만 걸 수 있어 창보다 먼저 건다
   watchBrowserNetwork();
+  configureChatPermissions();
   lockBrowserPermissions();
   watchBrowserDownloads();
   // 에이전트가 읽을 브라우저 콘솔 — 웹뷰가 붙기 전에 걸어야 첫 페이지 로그부터 잡힌다
@@ -3991,18 +4036,25 @@ app.whenReady().then(async () => {
 });
 
 // 창 닫힘 ≠ 세션 종료. 앱이 실제로 끝날 때 모든 SDK 프로세스를 abort 하고 버퍼를 디스크에 내린다.
-/** 세션 쿠키 저장은 비동기다 — 종료를 한 번만 미루고, 두 번째 호출에서 원래 정리를 한다. */
-let sessionCookiesSaved = false;
+/** 쿠키 저장과 모델 임시 파일 정리가 끝난 뒤 종료한다. */
+let quitCleanup: "idle" | "pending" | "done" = "idle";
 app.on("before-quit", (e) => {
+  if (quitCleanup === "pending") return e.preventDefault();
+  const downloads = dictation.shutdown();
   codexPredictions.clear();
-  if (!sessionCookiesSaved && appSettings().keepBrowserLogin) {
-    sessionCookiesSaved = true;
-    e.preventDefault();
-    void saveSessionCookies(session.fromPartition(BROWSER_PARTITION), app.getPath("userData"))
-      .then((n) => console.log(`[browser] 세션 쿠키 ${n}개 저장`))
-      .catch(() => {})
-      .finally(() => app.quit());
-    return;
+  if (quitCleanup === "idle") {
+    const cookies = appSettings().keepBrowserLogin;
+    if (downloads || cookies) {
+      e.preventDefault();
+      quitCleanup = "pending";
+      const save = cookies && saveSessionCookies(session.fromPartition(BROWSER_PARTITION), app.getPath("userData"))
+        .then((n) => console.log(`[browser] 세션 쿠키 ${n}개 저장`));
+      void Promise.allSettled([save, downloads]).then(() => {
+        quitCleanup = "done";
+        app.quit();
+      });
+      return;
+    }
   }
   agyQuotaRefresh.dispose();
   feedbackRunner?.dispose();

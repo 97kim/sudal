@@ -32,7 +32,7 @@ export function Modal({
   children: ReactNode;
 } & { [k: `data-${string}`]: boolean }) {
   return (
-    <div className={BACKDROP[variant]} onClick={onClose} {...data}>
+    <div data-modal-backdrop className={BACKDROP[variant]} onClick={onClose} {...data}>
       <div className={`rounded-xl border border-line bg-panel shadow-2xl ${className}`} onClick={(e) => e.stopPropagation()}>
         {children}
       </div>
