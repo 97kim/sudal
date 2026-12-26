@@ -57,6 +57,15 @@ export const settings: DeepPartial<typeof ko> = {
       dark: { label: "Dark", hint: "Always use a dark background." },
     },
   },
+  dictationModel: {
+    title: "Voice typing model",
+    description: "Audio stays on this device. Click the microphone in chat to download a new model. You can switch back to a downloaded model at any time.",
+    options: {
+      small: "Original model · smallest download",
+      balanced: "Balanced speed and accuracy",
+      turbo: "Higher accuracy · slower transcription",
+    },
+  },
   codexComposerPredictions: {
     title: "Codex next message suggestions",
     description: "When Codex uses the default OpenAI connection, Sudal sends an excerpt of the latest request and reply in a separate call to suggest a next message. This can count toward Codex usage.",

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyEvent, type RefObject } from "react";
 import { flushSync } from "react-dom";
 import { useTranslation } from "react-i18next";
-import { DICTATION_MODEL_BYTES, DICTATION_SECONDS, type DictationLanguage } from "@shared/dictation";
+import { DICTATION_MODELS, DICTATION_SECONDS, type DictationLanguage, type DictationModelId } from "@shared/dictation";
 import { startRecording, type Recording } from "../dictation-audio";
 import { kvGet, kvSet } from "../kv-store";
 import { IS_MAC, isMod, sc } from "../platform";
@@ -9,10 +9,13 @@ import { Icon } from "./Icon";
 import { hasModalDialog } from "./Modal";
 
 type Failure = "unsupported" | "downloadFailed" | "denied" | "microphone" | "silent" | "model" | "failed";
+type Job = { id: string; abort: AbortController; finishing?: boolean };
 type Phase =
-  | { kind: "idle" | "checking" | "setup" | "ready" | "requesting" | "transcribing" }
-  | { kind: "download"; percent: number }
-  | { kind: "recording"; audio: Recording; started: number }
+  | { kind: "idle" | "checking" | "ready" | "requesting" | "transcribing" }
+  | { kind: "setup"; model: DictationModelId }
+  | { kind: "download"; model: DictationModelId; percent: number }
+  | { kind: "recording"; id: string; model: DictationModelId; audio: Recording; started: number }
+  | { kind: "error"; reason: "initFailed"; model: DictationModelId }
   | { kind: "error"; reason: Failure };
 
 const LANGUAGE = "dictation.language";
@@ -68,7 +71,7 @@ export function useDictation(
 ) {
   const { t } = useTranslation();
   const [phase, setPhase] = useState<Phase>(idle);
-  const job = useRef<{ id: string; abort: AbortController } | null>(null);
+  const job = useRef<Job | null>(null);
   const selection = useRef({ value: "", start: 0, end: 0 });
   const api = window.sudal.dictation;
   const busy = ["checking", "requesting", "recording", "transcribing"].includes(phase.kind);
@@ -100,20 +103,31 @@ export function useDictation(
     return current;
   };
 
-  const download = async () => {
+  const initialize = async (model: DictationModelId, current: Job | null = begin()) => {
+    if (!current) return;
+    input.current?.focus();
+    setPhase({ kind: "download", model, percent: 100 });
+    const result = await api.initialize(current.id, model).catch(() => "failed");
+    if (job.current !== current) return;
+    job.current = null;
+    // 준비가 끝나도 사용자가 다시 누를 때까지 녹음하지 않는다.
+    if (result === "missing") return setPhase({ kind: "setup", model });
+    setPhase(result === "ready" ? { kind: "ready" } : { kind: "error", reason: "initFailed", model });
+  };
+
+  const download = async (model: DictationModelId) => {
     const current = begin();
     if (!current) return;
     input.current?.focus();
-    setPhase({ kind: "download", percent: 0 });
+    setPhase({ kind: "download", model, percent: 0 });
     const off = api.onProgress((id, percent) => {
-      if (job.current === current && current.id === id) setPhase({ kind: "download", percent });
+      if (job.current === current && current.id === id) setPhase({ kind: "download", model, percent });
     });
     try {
-      const ok = await api.download(current.id);
+      const ok = await api.download(current.id, model);
       if (job.current !== current) return;
-      job.current = null;
-      // 다운로드가 오래 걸려도 사용자가 다시 누를 때까지 녹음하지 않는다.
-      setPhase(ok ? { kind: "ready" } : { kind: "error", reason: "downloadFailed" });
+      if (!ok) return fail("downloadFailed");
+      await initialize(model, current);
     } catch {
       if (job.current === current) fail("downloadFailed");
     } finally {
@@ -140,12 +154,13 @@ export function useDictation(
     selection.current = { value: el.value, start: el.selectionStart, end: el.selectionEnd };
     setPhase({ kind: "checking" });
     try {
-      const status = await api.status();
+      const { model, status } = await api.status();
       if (job.current !== current) return;
       if (document.hidden || (focused && !document.hasFocus())) return cancel();
+      if (status === "needsSetup") return initialize(model, current);
       if (status !== "ready") {
         job.current = null;
-        setPhase(status === "missing" ? { kind: "setup" } : { kind: "error", reason: "unsupported" });
+        setPhase(status === "missing" ? { kind: "setup", model } : { kind: "error", reason: "unsupported" });
         return;
       }
       setPhase({ kind: "requesting" });
@@ -154,7 +169,8 @@ export function useDictation(
       });
       if (job.current !== current) return;
       if (document.hidden || (focused && !document.hasFocus())) return fail("microphone");
-      setPhase({ kind: "recording", audio, started: performance.now() });
+      api.prepare(current.id, model);
+      setPhase({ kind: "recording", id: current.id, model, audio, started: performance.now() });
     } catch (error) {
       if (job.current === current) fail(error instanceof DOMException && error.name === "NotAllowedError" ? "denied" : "microphone");
     }
@@ -162,12 +178,14 @@ export function useDictation(
 
   const finish = useCallback(async () => {
     const current = job.current;
-    if (!current || phase.kind !== "recording") return;
+    // 자동 종료와 입력 버튼이 같은 프레임에 겹쳐도 녹음 한 건을 한 번만 확정한다.
+    if (!current || phase.kind !== "recording" || phase.id !== current.id || current.finishing) return;
+    current.finishing = true;
     setPhase({ kind: "transcribing" });
     try {
       const pcm = await phase.audio.finish();
       if (job.current !== current) return;
-      const result = await api.transcribe(current.id, pcm, language());
+      const result = await api.transcribe(current.id, pcm, language(), phase.model);
       if (job.current !== current) return;
       if ("error" in result) {
         job.current = null;
@@ -307,12 +325,19 @@ export function useDictation(
         <div className="min-w-[90px] flex-1 leading-5" role={phase.kind === "error" ? "alert" : "status"}>
           {phase.kind === "error" ? t(`chat.dictation.${phase.reason}`)
             : phase.kind === "download" ? <>
-              {t("chat.dictation.downloading", { percent: phase.percent })}
+              {t(phase.percent === 100 ? "chat.dictation.initializing" : "chat.dictation.downloading", {
+                model: DICTATION_MODELS[phase.model].name, percent: phase.percent,
+              })}
               <div className="my-1 h-1 overflow-hidden rounded bg-line"><div className="h-full bg-accent" style={{ width: `${phase.percent}%` }} /></div>
-            </> : t(`chat.dictation.${phase.kind}`, { size: Math.round(DICTATION_MODEL_BYTES / 1e6) })}
+            </> : phase.kind === "setup" ? t("chat.dictation.setup", {
+              model: DICTATION_MODELS[phase.model].name, size: Math.round(DICTATION_MODELS[phase.model].bytes / 1e6),
+            }) : t(`chat.dictation.${phase.kind}`)}
         </div>
-        {phase.kind === "setup" && <button type="button" className={primary} data-dictation-download onClick={() => void download()}>{t("chat.dictation.download")}</button>}
+        {phase.kind === "setup" && <button type="button" className={primary} data-dictation-download onClick={() => void download(phase.model)}>{t("chat.dictation.download")}</button>}
         {phase.kind === "ready" && <button type="button" className={primary} onClick={() => void start()}>{label}</button>}
+        {phase.kind === "error" && phase.reason === "initFailed" && (
+          <button type="button" data-dictation-retry-init className={primary} onClick={() => void initialize(phase.model)}>{t("chat.dictation.retryInit")}</button>
+        )}
         {phase.kind === "error" && phase.reason === "microphone" && (
           <button type="button" className={primary} onClick={() => void start()}>{t("chat.dictation.retry")}</button>
         )}

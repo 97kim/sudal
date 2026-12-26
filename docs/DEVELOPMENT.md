@@ -157,8 +157,9 @@ CLI 를 붙일 때는 그 값을 준다(`SUDAL_USERDATA=$PWD/userdata`). 스크�
 브라우저를 내려받지 않는다. `userdata/`·`repo/`·스크린샷·로그는 만들어지는 것이라 추적하지 않는다.
 
 음성 입력은 `yarn build` 후 루트에서 `node e2e/check-dictation.cjs`로 검사한다. 임시 프로필과 Web Audio 가상 마이크를 사용해 실제 마이크나 모델 다운로드 없이 테스트한다.
-한글 조합 중 녹음 시작, 다운로드 중 명령 목록 닫기, 검색창 포커스 유지, 승인 요청과 녹음 단축키의 우선순위도 이 테스트에서 확인한다.
-`node e2e/check-dictation.cjs /path/to/ggml-small-q5_1.bin /path/to/ko.wav`로 실행하면 같은 테스트에서 실제 인식 모듈을 쓴다. 모델은 `src/main/dictation-model.ts`에서 지정한 파일, 음성은 “음성”이 들어 있는 한국어 문장을 사용한다.
+모델 선택과 저장, 다운로드 중 탭 전환, 초기화 실패 후 재시도, 녹음 전 마이크 사용 여부를 확인한다. 한글 조합 중 녹음 시작, 검색창 포커스 유지, 승인 요청과 녹음 단축키의 우선순위도 검사한다.
+`src/main/dictation.test.ts`에서는 워커 종료와 시간 초과를 재현해 녹음 복구, 모델별 GPU·CPU 전환, 재시도 중 취소를 검사한다.
+`node e2e/check-dictation.cjs /path/to/ggml-small-q5_1.bin /path/to/ko.wav`로 실행하면 같은 테스트에서 실제 인식 모듈을 쓴다. 모델은 `src/main/dictation-model.ts`에 등록된 원래 파일 이름(`ggml-small-q5_1.bin`, `ggml-small-q8_0.bin`, `ggml-large-v3-turbo-q5_0.bin`)을 유지한다. 테스트가 파일 이름으로 모델을 고른다. 음성은 “음성”이 들어 있는 한국어 문장을 사용한다.
 Mac에서 Windows 패키지를 빌드할 때는 `yarn install --frozen-lockfile`로 받은 Yarn 1 캐시에서 Windows용 모듈을 가져온다.
 
 스크립트는 한국어 화면의 글자로 요소를 찾는다. 새 userData 는 macOS 언어를 따라가므로, 한국어가 아닌 환경에서는 먼저

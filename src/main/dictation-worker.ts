@@ -9,11 +9,16 @@ interface Whisper {
 }
 
 process.parentPort.once("message", async ({ data }) => {
-  const { model, pcm, language } = data;
+  const { model, useGpu } = data;
   try {
     const require = createRequire(import.meta.url);
     const { WhisperContext } = require(`@fugood/node-whisper-${process.platform}-${process.arch}`);
-    const context: Whisper = await new WhisperContext({ filePath: model, useGpu: false, useFlashAttn: true });
+    const context: Whisper = await new WhisperContext({ filePath: model, useGpu, useFlashAttn: true });
+    const audio = new Promise<{ pcm: ArrayBuffer; language: DictationLanguage }>(resolve => {
+      process.parentPort.once("message", event => resolve(event.data));
+    });
+    process.parentPort.postMessage(true);
+    const { pcm, language } = await audio;
     let text: string;
     try {
       const { result } = await context.transcribeData(pcm, { language, maxThreads: 4, temperature: 0 }).promise;
