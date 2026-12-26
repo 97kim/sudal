@@ -60,6 +60,10 @@
     "remark-gfm": "^4.0.1",
     "zod": "^4"
   },
+  "optionalDependencies": {
+    "@fugood/node-whisper-darwin-arm64": "1.1.3",
+    "@fugood/node-whisper-win32-x64": "1.1.3"
+  },
   "devDependencies": {
     "@electron/fuses": "1.8.0",
     "@tailwindcss/vite": "^4.3.3",

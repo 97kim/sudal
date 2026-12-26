@@ -26,6 +26,7 @@ import {
 } from "@shared/snippets";
 import { Icon } from "./Icon";
 import { ContextGauge } from "./ContextGauge";
+import { useDictation } from "./Dictation";
 import { parseAppCommand } from "@shared/app-commands";
 import { filterCodexMentions, parseDollarQuery, type CodexMention } from "@shared/codex-mentions";
 import { clearComposerDraft, composerImageGeneration, loadComposerDraft, loadComposerFiles, loadComposerImages, MAX_COMPOSER_IMAGES, onComposerDraftAppend, onComposerFilesDrop, onComposerImagesChanged, saveComposerDraft, saveComposerFiles, updateComposerImages, withAttachedFiles, type ComposerFile, type ComposerImage as Pending } from "../composer-draft";
@@ -50,6 +51,7 @@ const POLICY_TAG: Record<PermissionPolicy, string> = {
 
 export function Composer({
   disabled,
+  focused = true,
   running,
   runningHint,
   providerLabel,
@@ -78,6 +80,7 @@ export function Composer({
   modelPickerOpen,
 }: {
   disabled: boolean;
+  focused?: boolean;
   contextPercent?: number | null;
   onOpenContext?: () => void;
   modelLabel?: string;
@@ -150,11 +153,17 @@ export function Composer({
   // 문구는 값으로 두고 그릴 때 번역한다
   const [imageLimit, setImageLimit] = useState(false);
   const ref = useRef<HTMLTextAreaElement>(null);
+  const [caret, setCaret] = useState(0);
+  const insertDictation = useCallback((value: string, at: number) => {
+    setText(value);
+    setCaret(at);
+  }, []);
+  const dictation = useDictation(ref, draftKey, focused && !disabled, insertDictation);
   const [suggestion, setSuggestion] = useState<{ turnId: string; text: string } | null>(null);
   const [dismissedTurn, setDismissedTurn] = useState<string | null>(null);
   const requestedTurn = useRef<string | null>(null);
   const eligibleTurn = predictionTurnId && predictionTurnId !== dismissedTurn && !disabled && !running && !text && !images.length && !files.length ? predictionTurnId : null;
-  const prediction = eligibleTurn && suggestion?.turnId === eligibleTurn ? suggestion.text : null;
+  const prediction = !dictation.busy && eligibleTurn && suggestion?.turnId === eligibleTurn ? suggestion.text : null;
   useEffect(() => {
     if (!eligibleTurn || !draftKey || requestedTurn.current === eligibleTurn) return;
     let active = true;
@@ -210,7 +219,6 @@ export function Composer({
   const [dismissed, setDismissed] = useState(false); // Esc 로 닫은 뒤 텍스트가 바뀌기 전까지 유지
   const [selected, setSelected] = useState(0);
   // "$" 목록은 커서 앞 글로 판단한다(문장 중간에서도 쓴다). 커서는 입력·선택·클릭 때 따라간다.
-  const [caret, setCaret] = useState(0);
   const dollar = slashQuery === null && mentions ? parseDollarQuery(text.slice(0, caret)) : null;
   const mentionRows: PaletteRow[] = dollar
     ? filterCodexMentions(mentions ?? [], dollar.query).map((m) => ({ kind: "mention", key: `m:${m.kind}:${m.name}`, mention: m }))
@@ -240,6 +248,7 @@ export function Composer({
     snippetRows.length === 0;
   const loadingMentions = dollar !== null && mentionsLoading && mentionRows.length === 0;
   const popoverOpen =
+    !dictation.busy &&
     (slashQuery !== null || dollar !== null) &&
     !dismissed &&
     (matches.length > 0 || loadingCommands || loadingMentions);
@@ -321,7 +330,7 @@ export function Composer({
   // 턴 진행 중에도 보낼 수 있다: main 이 프롬프트 큐에 넣고 턴이 끝나면 자동 전송한다.
   const submit = useCallback(async () => {
     const trimmed = text.trim();
-    if ((!trimmed && images.length === 0 && files.length === 0) || disabled) return;
+    if ((!trimmed && images.length === 0 && files.length === 0) || disabled || dictation.busy) return;
     if (images.length > 0 && imagesDisabledReason) { setError(imagesDisabledReason); return; }
     setError(null);
     setImageLimit(false);
@@ -371,12 +380,18 @@ export function Composer({
     } catch (e) {
       setError(userErrorMessage(e));
     }
-  }, [text, images, files, disabled, onSend, draftKey, onClear, t, commands, isAppCommand, imagesDisabledReason]);
+  }, [text, images, files, disabled, dictation.busy, onSend, draftKey, onClear, t, commands, isAppCommand, imagesDisabledReason]);
 
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.defaultPrevented || dictation.busy) return;
     // 한국어 IME 조합 중 Enter 는 조합 확정이지 전송이 아니다.
     // (isComposing 이 false 로 오는 브라우저/시점이 있어 keyCode 229 도 같이 본다)
     if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    // 받아쓰기를 끝낸 키를 누르고 있어도 메시지를 보내거나 에이전트 작업을 중단하지 않는다.
+    if (e.repeat && (e.key === "Escape" || (e.key === "Enter" && !e.shiftKey))) {
+      e.preventDefault();
+      return;
+    }
     // 커맨드 팝오버가 열려 있으면 화살표·Tab·Enter 는 목록 조작이다.
     if (popoverOpen && matches.length > 0) {
       if (e.key === "ArrowDown") {
@@ -497,11 +512,12 @@ export function Composer({
     takeFiles(Array.from(e.dataTransfer.files));
   };
 
-  const canSend = !disabled && (text.trim().length > 0 || images.length > 0 || files.length > 0);
+  const canSend = !disabled && !dictation.busy && (text.trim().length > 0 || images.length > 0 || files.length > 0);
 
   return (
     // @container: 채팅 열이 좁아지면(에디터·오른쪽 패널을 함께 열었을 때) 툴바 글자를 숨기고 아이콘만 남겨 줄바꿈으로 깨지지 않게 한다.
-    <div className="@container relative px-3 pb-4 pt-2 @[520px]:px-6" data-composer data-composer-tab={draftKey}>
+    <div className="@container relative px-3 pb-4 pt-2 @[520px]:px-6" data-composer data-composer-tab={draftKey}
+      onKeyDownCapture={dictation.onKeyDownCapture} onKeyDown={dictation.onKeyDown}>
       {popoverOpen && (
         <div
           className="absolute bottom-full left-6 right-6 z-10 mb-1 overflow-hidden rounded-lg border border-line bg-panel shadow-pop"
@@ -654,12 +670,13 @@ export function Composer({
             onKeyDown={onKeyDown}
             onPaste={onPaste}
             disabled={disabled}
+            readOnly={dictation.busy}
             rows={1}
             aria-label={t("chat.composer.messageInput")}
             placeholder={
               disabled
                 ? (disabledText ?? t("chat.composer.placeholderNeedCwd"))
-                : running
+                : dictation.busy ? "" : running
                   ? (runningHint ?? t("chat.composer.placeholderQueue"))
                   : prediction ? "" : t("chat.composer.placeholder")
             }
@@ -678,7 +695,8 @@ export function Composer({
             </div>
           )}
         </div>
-        <div className="flex items-center gap-1 whitespace-nowrap px-3 pb-2.5 pt-1">
+        {dictation.bar}
+        <div className={`${dictation.busy ? "hidden" : "flex"} items-center gap-1 whitespace-nowrap px-3 pb-2.5 pt-1`}>
           <input ref={mentionFileRef} type="file" multiple hidden onChange={(e) => { takeFiles(Array.from(e.target.files ?? [])); e.target.value = ""; }} />
           <input
             ref={fileRef}
@@ -725,6 +743,7 @@ export function Composer({
           <span className="ml-auto @[380px]:hidden" />
           {onOpenModel && <button ref={modelButtonRef} type="button" onClick={onOpenModel} title={t("nav.modelPicker.title")} aria-label={t("nav.modelPicker.title")} aria-haspopup="dialog" aria-expanded={modelPickerOpen} className="flex min-w-0 max-w-[45%] items-center gap-1 rounded-md px-2 py-1.5 text-sm text-fg hover:bg-panel-2"><span className="truncate">{modelLabel || t("session.model.default")}</span><Icon name="chevronDown" size={14} className="text-muted" /></button>}
           {onOpenContext && <ContextGauge percent={contextPercent} onOpen={onOpenContext} />}
+          {dictation.mic}
           {running ? (
             <>
               {canSend && (
@@ -813,7 +832,9 @@ export function Composer({
       )}
       <div className="mono mt-1.5 flex justify-between gap-2 overflow-hidden whitespace-nowrap px-1 text-[10px] text-muted">
         <span className="min-w-0 truncate">
-          {error ? (
+          {dictation.busy ? (
+            <span className="hidden @[380px]:inline">{t("chat.dictation.local")}</span>
+          ) : error ? (
             <span className="text-err">{error}</span>
           ) : imageLimit ? (
             <span className="text-err">{t("chat.composer.imageLimit", { count: MAX_IMAGES })}</span>
@@ -821,7 +842,11 @@ export function Composer({
             <span className="hidden @[440px]:inline">{t("chat.composer.pasteImage")}</span>
           )}
         </span>
-        <span className="hidden shrink-0 @[380px]:inline">{t("chat.composer.sendKeys")}</span>
+        {dictation.busy ? (
+          <span className="shrink-0">{t(dictation.recording ? "chat.dictation.keys" : "chat.dictation.cancelKey")}</span>
+        ) : (
+          <span className="hidden shrink-0 @[380px]:inline">{t("chat.composer.sendKeys")}</span>
+        )}
       </div>
     </div>
   );

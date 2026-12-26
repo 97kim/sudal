@@ -23,6 +23,7 @@ import type { SnippetDto } from "./snippets";
 import type { SearchHit } from "./transcript-search";
 import type { WorkspaceModel } from "./workspace-model";
 import type { PricingEntry, UsageFilter, UsageSummary } from "./usage";
+import type { DictationLanguage, DictationResult, DictationStatus } from "./dictation";
 
 export const HTML_PREVIEW_PARTITION = "sudal-html-preview";
 
@@ -235,6 +236,11 @@ export type CompactResult =
   | { ok: false; error: string };
 
 export const IPC = {
+  dictationStatus: "dictation:status",
+  dictationDownload: "dictation:download",
+  dictationProgress: "dictation:progress",
+  dictationTranscribe: "dictation:transcribe",
+  dictationCancel: "dictation:cancel",
   appInfo: "app:info",
   appModels: "app:models",
   appOpenLogs: "app:open-logs",
@@ -876,6 +882,13 @@ export interface SudalApi {
     newCode(): Promise<MobileStatusDto>;
     revoke(id: string): Promise<MobileStatusDto>;
     onChanged(listener: (status: MobileStatusDto) => void): () => void;
+  };
+  dictation: {
+    status(): Promise<DictationStatus>;
+    download(id: string): Promise<boolean>;
+    onProgress(listener: (id: string, percent: number) => void): () => void;
+    transcribe(id: string, pcm: ArrayBuffer, language: DictationLanguage): Promise<DictationResult>;
+    cancel(id: string): void;
   };
   app: {
     info(): Promise<AppInfoDto>;

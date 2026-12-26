@@ -16,6 +16,8 @@ const NAMES = [
   "safeStorage",
   "session",
   "shell",
+  "systemPreferences",
+  "utilityProcess",
   "webContents",
 ];
 

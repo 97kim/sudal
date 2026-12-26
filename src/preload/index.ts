@@ -27,6 +27,17 @@ import {
 
 const api: SudalApi = {
   platform: process.platform,
+  dictation: {
+    status: () => ipcRenderer.invoke(IPC.dictationStatus),
+    download: id => ipcRenderer.invoke(IPC.dictationDownload, id),
+    onProgress: listener => {
+      const handler = (_e: IpcRendererEvent, id: string, percent: number) => listener(id, percent);
+      ipcRenderer.on(IPC.dictationProgress, handler);
+      return () => ipcRenderer.removeListener(IPC.dictationProgress, handler);
+    },
+    transcribe: (id, pcm, language) => ipcRenderer.invoke(IPC.dictationTranscribe, id, pcm, language),
+    cancel: id => ipcRenderer.send(IPC.dictationCancel, id),
+  },
   mobile: {
     status: () => ipcRenderer.invoke(IPC.mobileStatus),
     newCode: () => ipcRenderer.invoke(IPC.mobileNewCode),

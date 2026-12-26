@@ -1,0 +1,324 @@
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyEvent, type RefObject } from "react";
+import { flushSync } from "react-dom";
+import { useTranslation } from "react-i18next";
+import { DICTATION_MODEL_BYTES, DICTATION_SECONDS, type DictationLanguage } from "@shared/dictation";
+import { startRecording, type Recording } from "../dictation-audio";
+import { kvGet, kvSet } from "../kv-store";
+import { IS_MAC, isMod, sc } from "../platform";
+import { Icon } from "./Icon";
+import { hasModalDialog } from "./Modal";
+
+type Failure = "unsupported" | "downloadFailed" | "denied" | "microphone" | "silent" | "model" | "failed";
+type Phase =
+  | { kind: "idle" | "checking" | "setup" | "ready" | "requesting" | "transcribing" }
+  | { kind: "download"; percent: number }
+  | { kind: "recording"; audio: Recording; started: number }
+  | { kind: "error"; reason: Failure };
+
+const LANGUAGE = "dictation.language";
+const shortcut = sc("Mod+Shift+M");
+const idle: Phase = { kind: "idle" };
+const smallButton = "shrink-0 rounded-md px-2 py-1 text-xs hover:bg-panel-2 focus-visible:outline-accent";
+const primary = "shrink-0 rounded-md bg-primary px-2.5 py-1.5 text-xs font-medium text-on-primary hover:bg-primary-hover";
+
+function isVoiceShortcut(e: KeyboardEvent) {
+  return e.code === "KeyM" && isMod(e) && e.shiftKey && !e.altKey && !(IS_MAC ? e.ctrlKey : e.metaKey);
+}
+
+// 검색·워크스페이스 전환 창은 aria-modal이 없고, 빈 곳을 클릭하면 포커스가 body로 옮겨간다.
+function hasOverlay() {
+  return hasModalDialog() || !!document.querySelector("[data-modal-backdrop], [data-model-picker]");
+}
+
+function language(): DictationLanguage {
+  const saved = kvGet(LANGUAGE);
+  if (saved === "ko" || saved === "en" || saved === "auto") return saved;
+  return document.documentElement.lang === "ko" ? "ko" : "en";
+}
+
+function Meter({ audio, started }: { audio: Recording; started: number }) {
+  const [levels, setLevels] = useState<number[]>(() => Array(64).fill(0));
+  useEffect(() => {
+    const timer = setInterval(() => {
+      const next = audio.level();
+      setLevels(prev => [...prev.slice(1), next]);
+    }, 65);
+    return () => clearInterval(timer);
+  }, [audio]);
+  const seconds = Math.min(DICTATION_SECONDS, Math.floor((performance.now() - started) / 1000));
+  return (
+    <>
+      <span className="mono shrink-0 text-xs tabular-nums">
+        {Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, "0")}
+        <span className="text-muted"> / {DICTATION_SECONDS / 60}:00</span>
+      </span>
+      <span className="flex h-6 min-w-0 flex-1 items-center justify-end gap-0.5 overflow-hidden" aria-hidden>
+        {levels.map((level, i) => <span key={i} className="w-0.5 shrink-0 rounded-full bg-accent" style={{ height: 3 + level * 20 }} />)}
+      </span>
+    </>
+  );
+}
+
+/** 한 입력창에서 시작한 작업만 그 입력창의 선택 범위를 바꾼다. 탭 전환 뒤 도착한 결과는 폐기한다. */
+export function useDictation(
+  input: RefObject<HTMLTextAreaElement | null>,
+  draftKey: string | undefined,
+  enabled: boolean,
+  onInsert: (text: string, caret: number) => void,
+) {
+  const { t } = useTranslation();
+  const [phase, setPhase] = useState<Phase>(idle);
+  const job = useRef<{ id: string; abort: AbortController } | null>(null);
+  const selection = useRef({ value: "", start: 0, end: 0 });
+  const api = window.sudal.dictation;
+  const busy = ["checking", "requesting", "recording", "transcribing"].includes(phase.kind);
+
+  const cancel = useCallback(() => {
+    const current = job.current;
+    if (current) {
+      job.current = null;
+      current.abort.abort();
+      api.cancel(current.id);
+    }
+    setPhase(idle);
+  }, [api]);
+
+  useLayoutEffect(() => {
+    if (!enabled) cancel();
+    return cancel;
+  }, [cancel, draftKey, enabled]);
+
+  const fail = (reason: Failure) => {
+    cancel();
+    setPhase({ kind: "error", reason });
+  };
+
+  const begin = () => {
+    if (!enabled || job.current) return null;
+    const current = { id: crypto.randomUUID(), abort: new AbortController() };
+    job.current = current;
+    return current;
+  };
+
+  const download = async () => {
+    const current = begin();
+    if (!current) return;
+    input.current?.focus();
+    setPhase({ kind: "download", percent: 0 });
+    const off = api.onProgress((id, percent) => {
+      if (job.current === current && current.id === id) setPhase({ kind: "download", percent });
+    });
+    try {
+      const ok = await api.download(current.id);
+      if (job.current !== current) return;
+      job.current = null;
+      // 다운로드가 오래 걸려도 사용자가 다시 누를 때까지 녹음하지 않는다.
+      setPhase(ok ? { kind: "ready" } : { kind: "error", reason: "downloadFailed" });
+    } catch {
+      if (job.current === current) fail("downloadFailed");
+    } finally {
+      off();
+    }
+  };
+
+  const start = async (composing = false) => {
+    const el = input.current;
+    if (!el) return;
+    const current = begin();
+    if (!current) return;
+    const focused = document.hasFocus();
+    // 단축키로 시작할 때도 마이크 버튼 클릭처럼 IME가 마지막 글자를 먼저 확정하게 한다.
+    if (composing) {
+      el.blur();
+      setPhase({ kind: "checking" });
+      await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+      if (job.current !== current) return;
+      if (document.hidden || (focused && !document.hasFocus()) ||
+          (document.activeElement !== document.body && document.activeElement !== el)) return cancel();
+    }
+    el.focus();
+    selection.current = { value: el.value, start: el.selectionStart, end: el.selectionEnd };
+    setPhase({ kind: "checking" });
+    try {
+      const status = await api.status();
+      if (job.current !== current) return;
+      if (document.hidden || (focused && !document.hasFocus())) return cancel();
+      if (status !== "ready") {
+        job.current = null;
+        setPhase(status === "missing" ? { kind: "setup" } : { kind: "error", reason: "unsupported" });
+        return;
+      }
+      setPhase({ kind: "requesting" });
+      const audio = await startRecording(current.abort.signal, () => {
+        if (job.current === current) fail("microphone");
+      });
+      if (job.current !== current) return;
+      if (document.hidden || (focused && !document.hasFocus())) return fail("microphone");
+      setPhase({ kind: "recording", audio, started: performance.now() });
+    } catch (error) {
+      if (job.current === current) fail(error instanceof DOMException && error.name === "NotAllowedError" ? "denied" : "microphone");
+    }
+  };
+
+  const finish = useCallback(async () => {
+    const current = job.current;
+    if (!current || phase.kind !== "recording") return;
+    setPhase({ kind: "transcribing" });
+    try {
+      const pcm = await phase.audio.finish();
+      if (job.current !== current) return;
+      const result = await api.transcribe(current.id, pcm, language());
+      if (job.current !== current) return;
+      if ("error" in result) {
+        job.current = null;
+        return setPhase({ kind: "error", reason: result.error });
+      }
+      // React가 readOnly를 먼저 풀어야 Chromium의 한 번의 입력으로 처리되어 커서와 실행 취소가 유지된다.
+      flushSync(() => setPhase(idle));
+      if (job.current !== current) return;
+      const el = input.current;
+      if (!el || el.disabled) return;
+      const original = selection.current;
+      // 그사이 외부에서 글이 바뀐 경우 이전 선택 영역으로 새 글을 덮지 않는다.
+      const { start, end } = el.value === original.value ? original : { start: el.value.length, end: el.value.length };
+      const space = start === end && start === el.value.length && /[\p{L}\p{N}.!?]$/u.test(el.value) ? " " : "";
+      const words = space + result.text;
+      // 인식 결과를 기다리며 검색·편집을 시작한 사용자의 포커스와 새 입력을 건드리지 않는다.
+      if (document.activeElement === el && !hasOverlay()) {
+        el.setSelectionRange(start, end);
+        if (document.activeElement === el && document.execCommand("insertText", false, words)) return;
+      }
+      // setRangeText로 DOM부터 바꾸면 React가 이전 값을 기억해, 원래 문구로 되돌린 입력을 놓친다.
+      const text = el.value.slice(0, start) + words + el.value.slice(end);
+      const caret = start + words.length;
+      flushSync(() => onInsert(text, caret));
+      if (input.current === el) el.setSelectionRange(caret, caret);
+    } catch {
+      if (job.current === current) {
+        cancel();
+        setPhase({ kind: "error", reason: "failed" });
+      }
+    } finally {
+      if (job.current === current) job.current = null;
+    }
+  }, [api, phase, cancel, input, onInsert]);
+
+  useEffect(() => {
+    // 권한 창을 닫지 않거나 입력 장치가 응답하지 않으면 getUserMedia가 끝나지 않을 수 있다.
+    if (phase.kind !== "requesting") return;
+    const current = job.current;
+    const timer = setTimeout(() => {
+      if (job.current !== current) return;
+      cancel();
+      setPhase({ kind: "error", reason: "microphone" });
+    }, 60_000);
+    return () => clearTimeout(timer);
+  }, [phase, cancel]);
+
+  useEffect(() => {
+    if (phase.kind !== "recording") return;
+    const timer = setTimeout(finish, phase.started + DICTATION_SECONDS * 1000 - performance.now());
+    const hide = () => { if (document.hidden) cancel(); };
+    document.addEventListener("visibilitychange", hide);
+    window.addEventListener("blur", cancel);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", hide);
+      window.removeEventListener("blur", cancel);
+    };
+  }, [phase, finish, cancel]);
+
+  // 녹음 중 입력창을 벗어나도 취소·종료 키가 통한다. 승인 창보다 먼저 처리하되
+  // 검색창·편집기 등 다른 입력란의 Enter는 그 입력란에서 처리한다.
+  useLayoutEffect(() => {
+    if (!busy || !enabled) return;
+    const onKey = (e: KeyboardEvent) => {
+      const toggle = isVoiceShortcut(e);
+      if (!toggle && (e.isComposing || e.keyCode === 229)) return;
+      const target = e.target instanceof Element ? e.target : null;
+      const inPrompt = target?.closest("[data-permission-prompt]");
+      const enter = e.key === "Enter" && (target === input.current || target === document.body || inPrompt);
+      if (!toggle && !enter && e.key !== "Escape") return;
+      // 마이크가 꺼지고 인식만 남으면 검색·편집기·터미널에서 누른 키는 그곳에서 처리한다.
+      if (phase.kind === "transcribing" && (hasOverlay() ||
+          (target !== document.body && !inPrompt && !input.current?.closest("[data-composer]")?.contains(target)))) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.repeat) return;
+      if (e.key === "Escape") cancel();
+      else if (phase.kind === "recording") void finish();
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [busy, enabled, phase, input, cancel, finish]);
+
+  const onKeyDownCapture = (e: ReactKeyEvent) => {
+    if (busy || !enabled || !isVoiceShortcut(e.nativeEvent) || e.target !== input.current) return;
+    e.preventDefault();
+    if (!e.repeat) void start(e.nativeEvent.isComposing || e.keyCode === 229);
+  };
+
+  const onKeyDown = (e: ReactKeyEvent) => {
+    // 명령 팔레트·추천·스니펫·실행 중단이 처리하고 남은 Esc만 사용한다.
+    if (busy || phase.kind === "idle" || e.key !== "Escape" || e.defaultPrevented ||
+        e.nativeEvent.isComposing || e.keyCode === 229 || e.repeat) return;
+    if (phase.kind !== "download" || (e.target as HTMLElement).closest("[data-dictation]")) {
+      e.preventDefault();
+      cancel();
+      input.current?.focus();
+    }
+  };
+
+  const label = t("chat.dictation.start");
+  const mic = (
+    <button type="button" data-dictation-start disabled={!enabled || phase.kind === "download"}
+      title={`${label} (${shortcut})`} aria-label={label}
+      className="flex size-8 shrink-0 items-center justify-center rounded-md text-muted hover:bg-panel-2 hover:text-fg disabled:opacity-40"
+      onClick={() => void start()}>
+      <Icon name="mic" size={17} />
+    </button>
+  );
+  const closeLabel = t(busy || phase.kind === "download" ? "common.cancel" : "common.close");
+  const close = (
+    <button type="button" className={smallButton} data-dictation-cancel title={phase.kind === "download" ? closeLabel : `${closeLabel} (Esc)`} aria-label={closeLabel}
+      onClick={() => { cancel(); input.current?.focus(); }}>
+      <Icon name="x" size={16} />
+    </button>
+  );
+  const bar = phase.kind === "idle" ? null : (
+    <div data-dictation={phase.kind} data-dictation-busy={busy || undefined} className="mx-3 mb-2.5 flex min-h-9 flex-wrap items-center gap-2 rounded-lg bg-panel-2 px-2 py-1.5 text-xs text-fg">
+      {phase.kind === "recording" ? <>
+        <span className="size-2 shrink-0 rounded-full bg-err" />
+        <span role="status" className="sr-only @[380px]:not-sr-only">{t("chat.dictation.listening")}</span>
+        <Meter audio={phase.audio} started={phase.started} />
+        <select className="rounded bg-panel px-1 py-1 text-xs [text-align-last:center]" defaultValue={language()} aria-label={t("chat.dictation.language")}
+          onChange={e => { kvSet(LANGUAGE, e.target.value); input.current?.focus(); }}>
+          <option value="ko">{t("settings.language.options.ko.label")}</option>
+          <option value="en">{t("settings.language.options.en.label")}</option>
+          <option value="auto">{t("chat.dictation.auto")}</option>
+        </select>
+        {close}
+        <button type="button" data-dictation-finish className={`${primary} flex items-center gap-1`} onClick={() => { input.current?.focus(); void finish(); }}
+          title={t("chat.dictation.finishHint")} aria-label={t("chat.dictation.finish")}>
+          <Icon name="check" size={15} /><span className="hidden @[360px]:inline">{t("chat.dictation.finish")}</span>
+        </button>
+      </> : <>
+        <Icon name={phase.kind === "error" ? "alert" : "mic"} size={15} className={phase.kind === "error" ? "text-err" : "text-muted"} />
+        <div className="min-w-[90px] flex-1 leading-5" role={phase.kind === "error" ? "alert" : "status"}>
+          {phase.kind === "error" ? t(`chat.dictation.${phase.reason}`)
+            : phase.kind === "download" ? <>
+              {t("chat.dictation.downloading", { percent: phase.percent })}
+              <div className="my-1 h-1 overflow-hidden rounded bg-line"><div className="h-full bg-accent" style={{ width: `${phase.percent}%` }} /></div>
+            </> : t(`chat.dictation.${phase.kind}`, { size: Math.round(DICTATION_MODEL_BYTES / 1e6) })}
+        </div>
+        {phase.kind === "setup" && <button type="button" className={primary} data-dictation-download onClick={() => void download()}>{t("chat.dictation.download")}</button>}
+        {phase.kind === "ready" && <button type="button" className={primary} onClick={() => void start()}>{label}</button>}
+        {phase.kind === "error" && phase.reason === "microphone" && (
+          <button type="button" className={primary} onClick={() => void start()}>{t("chat.dictation.retry")}</button>
+        )}
+        {close}
+      </>}
+    </div>
+  );
+  return { bar, mic, busy, recording: phase.kind === "recording", onKeyDownCapture, onKeyDown };
+}

@@ -40,16 +40,21 @@ export function PermissionPrompt({
   const allowBtn = useRef<HTMLButtonElement>(null);
   // "허용" 에 포커스를 준다 — 단, 분할 화면의 다른 칸이면 주지 않는다. 옆 칸에서 쓰던 중에 누른 Enter 가 이 버튼을 누르게 된다.
   useEffect(() => {
-    if (paneFocus.current && !hasModalDialog()) allowBtn.current?.focus();
+    if (paneFocus.current && !hasModalDialog() && !document.querySelector("[data-dictation-busy]")) allowBtn.current?.focus();
   }, []);
   // Enter = 허용, Esc = 거부. 텍스트 입력 중이면 무시. 질문은 Enter 로 빈 답을 보내면 안 되므로 Esc(건너뛰기)만.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (hasModalDialog()) return;
-      const target = e.target as HTMLElement | null;
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || hasModalDialog()) return;
+      const target = e.target instanceof Element ? e.target : null;
       if (target && (target.tagName === "TEXTAREA" || target.tagName === "INPUT")) return;
       // 분할 화면이면 포커스된 칸의 승인 창만 — 안 그러면 양쪽 승인 창이 키 한 번에 같이 승인된다.
       if (!paneFocus.current) return;
+      // 받아쓰기 중에는 버튼을 직접 클릭해서만 승인한다. 키 반복으로 승인되는 것도 막는다.
+      if (e.repeat || document.querySelector("[data-dictation-busy]")) {
+        if (e.key === "Enter" && target?.closest("[data-permission-prompt]")) e.preventDefault();
+        return;
+      }
       // 처리한 키는 기본 동작을 막는다 — 포커스가 남아 있는 다른 버튼(옆 칸의 "허용" 등)이 같이 눌리지 않게.
       if (e.key === "Enter" && !isQuestion) {
         e.preventDefault();
@@ -69,7 +74,7 @@ export function PermissionPrompt({
 
   const { tool, input } = request;
   return (
-    <div className="mx-6 mb-2 rounded-xl border border-warn/50 bg-panel p-4 shadow-2xl">
+    <div data-permission-prompt className="mx-6 mb-2 rounded-xl border border-warn/50 bg-panel p-4 shadow-2xl">
       <div className="mb-1 flex items-center gap-2">
         <span className="h-2 w-2 rounded-full bg-warn" />
         <span className="font-medium">{request.title ? msgText(i18n, request.titleMsg, request.title) : t("chat.permission.title", { tool })}</span>
