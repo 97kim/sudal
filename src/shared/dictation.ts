@@ -2,7 +2,17 @@
 export const DICTATION_HZ = 16_000;
 export const DICTATION_SECONDS = 120;
 export const DICTATION_MAX_BYTES = DICTATION_HZ * DICTATION_SECONDS * 2;
-export const DICTATION_MODEL_BYTES = 190_085_487;
+export const DICTATION_MODELS = {
+  small: { name: "Whisper Small Q5", bytes: 190_085_487 },
+  balanced: { name: "Whisper Small Q8", bytes: 264_464_607 },
+  turbo: { name: "Whisper Large v3 Turbo", bytes: 574_041_195 },
+} as const;
+export type DictationModelId = keyof typeof DICTATION_MODELS;
+export const DICTATION_MODEL_IDS = Object.keys(DICTATION_MODELS) as DictationModelId[];
+export function isDictationModel(value: unknown): value is DictationModelId {
+  return typeof value === "string" && Object.hasOwn(DICTATION_MODELS, value);
+}
 export type DictationLanguage = "ko" | "en" | "auto";
-export type DictationStatus = "missing" | "ready" | "unsupported";
+export type DictationStatus = "missing" | "needsSetup" | "ready" | "unsupported";
+export type DictationInitResult = "ready" | "missing" | "failed";
 export type DictationResult = { text: string } | { error: "silent" | "model" | "failed" };

@@ -1,25 +1,45 @@
 import { createHash, randomUUID } from "node:crypto";
-import { createReadStream } from "node:fs";
+import { createReadStream, statSync } from "node:fs";
 import { mkdir, open, readdir, rename, rm, stat } from "node:fs/promises";
-import { dirname, join } from "node:path";
-import { DICTATION_MODEL_BYTES } from "@shared/dictation";
+import { basename, dirname, join } from "node:path";
+import { DICTATION_MODELS, type DictationModelId } from "@shared/dictation";
 
 // 모델 주소, 버전, 크기와 SHA-256 모두 고정한다. renderer는 URL이나 파일 경로를 넘기지 않는다.
-const FILE = "ggml-small-q5_1.bin";
+const BASE = "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/";
 const PART_SUFFIX = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}\.part$/i;
-const WHISPER_SMALL = {
-  url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/" + FILE,
-  bytes: DICTATION_MODEL_BYTES,
-  sha256: "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb",
-};
+const FILES = {
+  small: {
+    file: "ggml-small-q5_1.bin",
+    sha256: "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb",
+  },
+  balanced: {
+    file: "ggml-small-q8_0.bin",
+    sha256: "49c8fb02b65e6049d5fa6c04f81f53b867b5ec9540406812c643f177317f779f",
+  },
+  turbo: {
+    file: "ggml-large-v3-turbo-q5_0.bin",
+    sha256: "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",
+  },
+} satisfies Record<DictationModelId, { file: string; sha256: string }>;
 
 export class DictationModel {
   readonly path: string;
   private verified?: string;
   private cleanup?: Promise<void>;
 
-  constructor(dataDir: string, private readonly model = WHISPER_SMALL) {
-    this.path = join(dataDir, "dictation", FILE);
+  constructor(dataDir: string, id: DictationModelId, private readonly model: { url: string; bytes: number; sha256: string } = {
+    url: BASE + FILES[id].file, bytes: DICTATION_MODELS[id].bytes, sha256: FILES[id].sha256,
+  }) {
+    this.path = join(dataDir, "dictation", FILES[id].file);
+  }
+
+  hasExpectedSize(): boolean {
+    try {
+      const file = statSync(this.path);
+      return file.isFile() && file.size === this.model.bytes;
+    } catch {
+      return false;
+    }
   }
 
   // 단일 인스턴스 잠금을 얻은 뒤 한 번만 실행한다. 실행 중인 다운로드의 파일은 지우지 않는다.
@@ -29,11 +49,12 @@ export class DictationModel {
 
   private async removeOldParts(): Promise<void> {
     const dir = dirname(this.path);
+    const prefix = basename(this.path) + ".";
     const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
     for (const entry of entries) {
       if (!entry.isFile()) continue;
       const name = entry.name;
-      if (!name.startsWith(FILE + ".") || !PART_SUFFIX.test(name.slice(FILE.length + 1))) continue;
+      if (!name.startsWith(prefix) || !PART_SUFFIX.test(name.slice(prefix.length))) continue;
       await rm(join(dir, name), { force: true }).catch(() => {});
     }
   }
@@ -45,7 +66,7 @@ export class DictationModel {
       const key = [file.ino, file.mtimeMs, file.ctimeMs].join("/");
       if (key !== this.verified) {
         const hash = createHash("sha256");
-        for await (const chunk of createReadStream(this.path)) hash.update(chunk);
+        for await (const chunk of createReadStream(this.path, { highWaterMark: 256 * 1024 })) hash.update(chunk);
         if (hash.digest("hex") !== this.model.sha256) return false;
         this.verified = key;
       }

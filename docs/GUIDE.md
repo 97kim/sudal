@@ -99,7 +99,17 @@ App Server report the need to update instead of pretending to support them throu
 
 ## Voice typing
 
-Click the **microphone** in the chat input or press **⌘⇧M** (**Ctrl+Shift+M** on Windows). The first time, choose **Download** to get the Whisper model (about 190 MB). Then choose **Start voice typing** and allow microphone access. Voice typing is available on Apple Silicon Macs running macOS 15 or later and on Windows x64.
+Click the **microphone** in the chat input or press **⌘⇧M** (**Ctrl+Shift+M** on Windows). Voice typing is available on Apple Silicon Macs running macOS 15 or later and on Windows x64.
+
+If prompted, choose **Download** to get the selected model. Sudal may take a moment to prepare it after the first download. If the model fails to load, choose **Try loading again** to reuse the downloaded file. Once the model is ready, choose **Start voice typing** and allow microphone access.
+
+Choose a model under **Settings → General → Voice typing model**. You can switch back to a model without downloading it again.
+
+- **Whisper Small Q8** (about 264 MB) balances speed and accuracy. This is the default for new installations.
+- **Whisper Large v3 Turbo** (about 574 MB) prioritizes accuracy. Transcription can take longer.
+- **Whisper Small Q5** (about 190 MB) is the smallest download. If you already have it, it stays selected after the update.
+
+Sudal loads the model when recording starts. On Apple Silicon, Sudal uses the GPU first. If GPU processing fails, Sudal retries the same recording on the CPU.
 
 - While recording, choose Korean, English, or Auto-detect. Sudal remembers your choice.
 - Click **Insert** or press **Enter** to stop recording and insert the text at the cursor or replace your selection. After two minutes, recording stops and transcription starts automatically.

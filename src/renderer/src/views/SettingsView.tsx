@@ -24,6 +24,7 @@ import {
 } from "@shared/ipc";
 import type { NotifyOnDone } from "@shared/ipc";
 import { THEME_MODES } from "@shared/theme";
+import { DICTATION_MODEL_IDS, DICTATION_MODELS } from "@shared/dictation";
 import { applyThemeMode } from "../theme";
 import { Icon } from "../components/Icon";
 import { MobileAccessSettings } from "../components/MobileAccessSettings";
@@ -620,6 +621,28 @@ function GeneralSection() {
               <span>
                 <span className="block font-medium">{t(`settings.language.options.${v}.label`)}</span>
                 <span className="block text-[12px] leading-5 text-muted">{t(`settings.language.options.${v}.hint`)}</span>
+              </span>
+            </label>
+          ))}
+        </div>
+      </div>
+
+      <div className="mb-4 rounded-lg border border-line bg-panel p-4" data-setting="dictation-model">
+        <div id="dictation-model-title" className="mb-1 flex items-center gap-2 font-medium">
+          <Icon name="mic" size={14} className="text-accent" />
+          {t("settings.dictationModel.title")}
+        </div>
+        <p className="mb-3 text-[12px] leading-5 text-muted">{t("settings.dictationModel.description")}</p>
+        <div role="radiogroup" aria-labelledby="dictation-model-title" className="grid grid-cols-1 gap-2 xl:grid-cols-3">
+          {DICTATION_MODEL_IDS.map(id => (
+            <label key={id} className={radioCls(settings?.dictationModel === id)}>
+              <input type="radio" name="dictationModel" value={id} checked={settings?.dictationModel === id}
+                disabled={!settings} onChange={() => void save({ dictationModel: id })} className="mt-0.5" />
+              <span>
+                <span className="block font-medium">{DICTATION_MODELS[id].name}</span>
+                <span className="block text-[12px] leading-5 text-muted">
+                  {Math.round(DICTATION_MODELS[id].bytes / 1e6)} MB · {t(`settings.dictationModel.options.${id}`)}
+                </span>
               </span>
             </label>
           ))}

@@ -23,7 +23,7 @@ import type { SnippetDto } from "./snippets";
 import type { SearchHit } from "./transcript-search";
 import type { WorkspaceModel } from "./workspace-model";
 import type { PricingEntry, UsageFilter, UsageSummary } from "./usage";
-import type { DictationLanguage, DictationResult, DictationStatus } from "./dictation";
+import type { DictationInitResult, DictationLanguage, DictationModelId, DictationResult, DictationStatus } from "./dictation";
 
 export const HTML_PREVIEW_PARTITION = "sudal-html-preview";
 
@@ -142,6 +142,7 @@ export interface AppSettingsDto {
   /** 응답이 끝났을 때 macOS 알림: always = 항상, unfocused = 창이 포커스 밖이거나 다른 탭을 볼 때, off = 안 함. */
   notifyOnDone: NotifyOnDone;
   codexComposerPredictions: boolean;
+  dictationModel: DictationModelId;
   /** 새 탭의 권한. inherit = 새 탭을 열 때 보고 있던 탭과 같게. */
   newTabPolicy: NewTabPolicy;
   /** 새 탭의 모델(provider 별). 빈 문자열이면 CLI 기본값. 보던 탭이 같은 provider 로 모델을 골라 두었으면 그쪽이 먼저다. */
@@ -239,6 +240,8 @@ export const IPC = {
   dictationStatus: "dictation:status",
   dictationDownload: "dictation:download",
   dictationProgress: "dictation:progress",
+  dictationInitialize: "dictation:initialize",
+  dictationPrepare: "dictation:prepare",
   dictationTranscribe: "dictation:transcribe",
   dictationCancel: "dictation:cancel",
   appInfo: "app:info",
@@ -884,10 +887,12 @@ export interface SudalApi {
     onChanged(listener: (status: MobileStatusDto) => void): () => void;
   };
   dictation: {
-    status(): Promise<DictationStatus>;
-    download(id: string): Promise<boolean>;
+    status(): Promise<{ model: DictationModelId; status: DictationStatus }>;
+    download(id: string, model: DictationModelId): Promise<boolean>;
     onProgress(listener: (id: string, percent: number) => void): () => void;
-    transcribe(id: string, pcm: ArrayBuffer, language: DictationLanguage): Promise<DictationResult>;
+    initialize(id: string, model: DictationModelId): Promise<DictationInitResult>;
+    prepare(id: string, model: DictationModelId): void;
+    transcribe(id: string, pcm: ArrayBuffer, language: DictationLanguage, model: DictationModelId): Promise<DictationResult>;
     cancel(id: string): void;
   };
   app: {
