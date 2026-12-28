@@ -218,7 +218,7 @@ Drag the left edge to change the width (360~1200px, saved), and collapse or expa
 `@codemirror/merge`'s unified view, with deleted lines slotted in as red and changed lines painted green. Saving doesn't recreate the editor, so
 the cursor and undo are kept. Unsaved tabs are marked with a dot, and closing one asks "Save and close / Discard and close / Keep editing". If the file was changed outside after you read it,
 saving shows a conflict banner offering "Overwrite with my content / Reload from disk". Saving is allowed only inside the session's repository (or the working directory if there's none).
-The language is lazy-loaded by file name. Binary files and files over 1MB get a read-only notice only. Images (png/jpg/gif/webp/bmp/ico/avif/svg, up to 12MB) are
+The language is lazy-loaded by file name. Standard text editing and Git comparisons support files up to 1 MB. Images (png/jpg/gif/webp/bmp/ico/avif/svg, up to 12MB) are
 passed by main as a data URL, and the editor shows a preview on a checkerboard (with dimensions and file size; SVG is also drawn only as an `<img>`). Markdown (`.md/.markdown/.mdx`) first opens as a preview
 rendered by the same renderer as the chat with document styling (`.md-doc`: large headings and dividers, a 780px reading width, striped tables), and you switch with "Edit" in the header (what you're editing is reflected in the preview as is, and the editor is only hidden so undo stays). Clicking the path of a Read tool card
 selects that call's `offset`/`limit` line range and opens it scrolled to the center (if it's already open, it just moves).
@@ -227,8 +227,10 @@ In the **image viewer**, zoom with the − and + buttons, the mouse wheel, or a 
 Click the percentage to return to actual size (100%) or **Fit to screen** to see the entire image as the panel resizes. Double-click the image to switch between the two views.
 With the image area focused, press `+` or `=` to zoom in, `-` to zoom out, or `0` to return to actual size.
 
-**HTML files** (`.html`, `.htm`, `.xhtml`) open in Preview in the file tab. Choose **Edit** to change the code, then **Preview** to see unsaved changes.
-Links to specific lines open the editor with those lines selected. The preview runs in a temporary session isolated from the app and the in-app browser.
+**HTML files** (`.html`, `.htm`, `.xhtml`) up to 16 MB open in Preview in the file tab. Files over 4 MB open in **Preview only** mode. For files over 16 MB, choose **View in in-app browser**.
+For files up to 4 MB, choose **Edit** to change the code, then **Preview** to see unsaved changes. Links to specific lines open the editor with those lines selected.
+Sudal restores large drafts after a reload or restart. If a draft exceeds the recovery limit of 8,388,608 characters, Sudal warns you to save before reloading or quitting.
+The preview runs in a temporary session isolated from the app and the in-app browser.
 It loads local styles, images and scripts from the project and blocks external resources and page navigation. To load external resources or follow links, save the file and choose **View in in-app browser**.
 
 **Language servers**: The server specs are in `src/shared/lsp-servers.ts`: TypeScript/JavaScript (`typescript-language-server --stdio`, `.ts/.tsx/.js/.jsx/.mjs/.cjs`) and
@@ -536,7 +538,7 @@ scanned incrementally after 2 seconds (using `claude` in a terminal usually show
 `~/Library/Application Support/Sudal/` (if the old `ai-workbench/` folder exists, it's moved automatically on first launch). You can open the folder directly from Settings > General > Storage location.
 - `workspaces.json` — workspace and tab metadata (title, provider, policy, provider session id)
 - `threads/<tabId>.jsonl` — per-tab event log (replayed on restart, reopening closed tabs) · `threads/<tabId>.queue.json` — instructions queued while working
-- `renderer-state.json` — input box drafts, open editor files, split view, terminal layout (written the moment they change) · `schedules.json` — scheduled prompts
+- `renderer-state.json` — input box drafts, open editor files, split view, terminal layout · `editor-drafts/` — large drafts, removed when saved or discarded · `schedules.json` — scheduled prompts
 - `browser-session-cookies.enc` — cookies for keeping in-app browser logins, encrypted (deleted if you turn it off in settings)
 - `mobile-devices.json` — devices connected for Continue on your phone (token hashes only, mode 0600)
 - `cli-overrides.json` — manual CLI executable paths

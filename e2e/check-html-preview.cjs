@@ -34,6 +34,162 @@ async function checkWebRTC(preview) {
   }
 }
 
+async function checkLargeHtml({ project, page, app, active, preview, code, open, read }) {
+  const mb = 1024 * 1024;
+  const file = path.join(project, 'large.HTM');
+  const write = (size, title) => {
+    const tail = '--><link rel="stylesheet" href="style.css"><h1>' + title + '</h1>';
+    fs.writeFileSync(file, '<!--' + 'a'.repeat(size - 4 - tail.length) + tail);
+  };
+  write(4 * mb, 'editable');
+  await open(file);
+  assert.equal((await read()).title, 'editable');
+  assert.equal(await active.locator('[data-code-editor]').count(), 0, 'preview should not mount a hidden editor');
+  await active.locator('[data-html-view="edit"]').click();
+  await code.focus();
+  await page.keyboard.press('ControlOrMeta+a');
+  await page.keyboard.insertText('<h1>unsaved</h1>');
+  await active.locator('[data-html-view="preview"]').click();
+  assert.equal((await read()).title, 'unsaved');
+  assert.equal(fs.statSync(file).size, 4 * mb);
+
+  // If the file grew while the panel was closed, the draft wins until the user reloads.
+  await page.locator('[data-editor-pane-hide]').click();
+  await page.locator('[data-editor-pane]').waitFor({ state: 'detached' });
+  write(4 * mb + 1, 'external');
+  await open(file);
+  await active.locator('[data-conflict]').waitFor();
+  assert.equal((await read()).title, 'unsaved');
+  await active.locator('[data-conflict-reload]').click();
+  await active.locator('[data-html-preview-only]').waitFor();
+  assert.equal((await read()).title, 'external');
+  assert.equal(await active.locator('[data-code-editor], [data-html-view], [data-save-button], [data-attach-selection]').count(), 0);
+  const url = await preview.evaluate(view => view.getURL());
+  const neighbor = path.join(project, 'neighbor.txt');
+  fs.writeFileSync(neighbor, 'another tab');
+  await open(neighbor);
+  await preview.waitFor({ state: 'detached' });
+  assert.ok(await app.evaluate((_, url) => globalThis.released.includes(url), url));
+  write(2 * mb, 'smaller');
+  await open(file);
+  assert.equal((await read()).title, 'smaller');
+  assert.ok(await active.locator('[data-html-view="edit"]').isVisible());
+  assert.equal(await active.locator('[data-html-preview-only]').count(), 0);
+
+  // Without opening the code editor, grow past the limit again in the same tab.
+  await open(neighbor);
+  write(16 * mb, 'limit');
+  await open(file, 1);
+  await active.locator('[data-html-preview-only]').waitFor();
+  const full = await read();
+  assert.equal(full.title, 'limit');
+  assert.equal(full.color, 'rgb(1, 2, 3)');
+  assert.equal(full.origin, 'null');
+  assert.equal(full.bridge, 'undefined');
+  assert.equal(full.node, 'undefined');
+  assert.ok(await active.locator('[data-open-in-browser]').isVisible());
+  await open(neighbor);
+  fs.unlinkSync(file);
+  await open(file);
+  await active.getByText('파일이 없습니다.', { exact: true }).waitFor();
+  await open(neighbor);
+  write(2 * mb, 'recreated');
+  await open(file);
+  assert.equal((await read()).title, 'recreated');
+  assert.equal(await active.locator('[data-code-editor]').count(), 0);
+  await open(neighbor);
+  write(16 * mb, 'browser');
+  fs.appendFileSync(file, ' ');
+  await open(file);
+  await active.getByText(/16MB/).waitFor();
+  assert.equal(await preview.count(), 0);
+  await active.locator('[data-open-in-browser]').click();
+  const browser = page.locator('webview[partition="persist:sudal-browser"]:visible');
+  await browser.waitFor();
+  await page.waitForFunction(view => {
+    try { return view.getURL().endsWith('/large.HTM') && !view.isLoading(); } catch { return false; }
+  }, await browser.elementHandle());
+  assert.equal(await browser.evaluate(view => view.executeJavaScript('document.querySelector("h1")?.textContent')), 'browser');
+}
+
+// Flush on reload, recover the whole file (including edits past 4 MB) and remove the saved draft.
+async function checkDraftRecovery({ project, profile, page, active, code, open, read }) {
+  const file = path.join(project, 'tracked.html');
+  const original = fs.readFileSync(file, 'utf8');
+  const prefix = '<h1>복원</h1>';
+  await open(file);
+  await active.locator('[data-html-view="edit"]').click();
+  await code.focus();
+  await page.keyboard.press('ControlOrMeta+Home');
+  await page.keyboard.insertText(prefix);
+  await page.locator('[data-file-editor]:visible[data-dirty]').waitFor();
+  await page.reload();
+  assert.equal((await read()).title, '복원');
+  assert.equal(await active.getAttribute('data-dirty'), 'true');
+  assert.equal(fs.readFileSync(file, 'utf8'), original);
+  const dir = path.join(profile, 'editor-drafts');
+  const bodies = fs.readdirSync(dir);
+  assert.equal(bodies.length, 1);
+  assert.ok(fs.readFileSync(path.join(dir, bodies[0]), 'utf8') === prefix + original);
+  assert.ok(fs.statSync(path.join(profile, 'renderer-state.json')).size < 1024 * 1024);
+  // A restored draft must survive a tab switch even before CodeMirror first mounts.
+  await open(path.join(project, 'neighbor.txt'));
+  await open(file);
+  assert.equal((await read()).title, '복원');
+  assert.equal(await active.locator('[data-code-editor]').count(), 0);
+  await active.locator('[data-html-view="edit"]').click();
+  await code.focus();
+  await page.keyboard.press('ControlOrMeta+a');
+  await page.keyboard.insertText('<h1>small</h1>');
+  await active.locator('[data-save-button]').click();
+  await active.locator('[data-save-msg]').waitFor();
+  assert.equal(fs.readFileSync(file, 'utf8'), '<h1>small</h1>');
+  assert.equal(await active.getByText('새 파일', { exact: true }).count(), 0);
+  await page.reload();
+  assert.equal((await read()).title, 'small');
+  assert.equal(await active.getAttribute('data-dirty'), null);
+  assert.equal(await active.getByText('새 파일', { exact: true }).count(), 0);
+  assert.deepEqual(fs.readdirSync(dir), []);
+}
+
+async function checkDraftConflicts({ project, page, active, code, open }) {
+  for (const [name, external, text] of [
+    ['removed.html', null, '<h1>recover</h1>'],
+    ['empty.txt', 'x'.repeat(1024 * 1024 + 1), ''],
+    ['binary.html', Buffer.from([0, 1, 2]), '<h1>text</h1>'],
+    ['grown.html', 'x'.repeat(4 * 1024 * 1024 + 1), '<h1>draft</h1>'],
+  ]) {
+    const file = path.join(project, name);
+    fs.writeFileSync(file, '<h1>before</h1>');
+    await open(file, 1);
+    await code.focus();
+    await page.keyboard.press('ControlOrMeta+a');
+    if (text) await page.keyboard.insertText(text);
+    else await page.keyboard.press('Backspace');
+    await page.locator('[data-file-editor]:visible[data-dirty]').waitFor();
+    await page.locator('[data-editor-pane-hide]').click();
+    await page.locator('[data-editor-pane]').waitFor({ state: 'detached' });
+    if (external === null) fs.unlinkSync(file);
+    else fs.writeFileSync(file, external);
+    await open(file, 1);
+    await active.locator('[data-conflict]').waitFor();
+    await code.waitFor();
+    if (external === null) {
+      await page.locator('[data-editor-tab][data-active] [data-editor-tab-close]').click();
+      await page.locator('[data-editor-close-confirm] button').first().click();
+      await page.waitForFunction(p => ![...document.querySelectorAll('[data-file-editor]')].some(el => el.dataset.fileEditor === p), file);
+    } else {
+      await code.press('ControlOrMeta+s');
+      assert.ok(fs.readFileSync(file).equals(Buffer.from(external)));
+      await active.locator('[data-conflict-overwrite]').click();
+      await active.locator('[data-save-msg]').waitFor();
+      assert.equal(await active.locator('[data-conflict]').count(), 0);
+      assert.ok(await code.isVisible());
+    }
+    assert.equal(fs.readFileSync(file, 'utf8'), text);
+  }
+}
+
 // SVGs use the ordinary image viewer, with an independent zoom for each file.
 async function checkImageZoom(page, active) {
   const viewer = active.locator('[data-image-preview]');
@@ -126,7 +282,8 @@ async function checkImageZoom(page, active) {
   const git = (...args) => execFileSync('git', args, { cwd: project, stdio: 'pipe' });
   git('init', '-q');
   fs.writeFileSync(restored, '<h1>Restore me</h1>');
-  git('add', 'restored.html');
+  fs.writeFileSync(path.join(project, 'tracked.html'), '<!--' + 'a'.repeat(4 * 1024 * 1024 - 7) + '-->');
+  git('add', 'restored.html', 'tracked.html');
   git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false',
     '-c', 'core.hooksPath=' + path.join(profile, 'no-hooks'), 'commit', '-m', 'fixture');
   fs.unlinkSync(restored);
@@ -268,6 +425,8 @@ async function checkImageZoom(page, active) {
     await page.locator('[data-html-view="preview"]').click();
     assert.equal((await read()).title, 'draft!');
     assert.equal(fs.readFileSync(file, 'utf8'), html);
+    await open(path.join(project, 'style.css'));
+    await code.waitFor();
     await open(file, 3);
     await code.waitFor();
     await page.waitForFunction(() => window.getSelection()?.toString() === '<h1>draft</h1>');
@@ -276,7 +435,7 @@ async function checkImageZoom(page, active) {
     assert.equal((await read()).title, 'original!');
     await page.locator('[data-open-in-browser]').click();
     await page.locator('webview[partition="persist:sudal-browser"]').waitFor();
-    assert.equal(await page.locator('[data-editor-tab]').count(), 2);
+    assert.equal(await page.locator('[data-editor-tab]').count(), 3);
     const other = path.join(project, 'other.htm');
     fs.writeFileSync(other, '<h1>linked line</h1>');
     await open(other, 1);
@@ -360,7 +519,11 @@ async function checkImageZoom(page, active) {
     await page.locator('[data-editor-tab][data-active] [data-editor-tab-close]').click();
     await preview.waitFor({ state: 'detached' });
     assert.ok(await app.evaluate((_, url) => globalThis.released.includes(url), closingUrl));
-    console.log('HTML/XHTML preview, isolation, draft, reveal, undo, recovery, browser tab, Markdown and image zoom: passed');
+    const fixture = { project, profile, page, app, active, preview, code, open, read };
+    await checkLargeHtml(fixture);
+    await checkDraftConflicts(fixture);
+    await checkDraftRecovery(fixture);
+    console.log('HTML/XHTML preview, size limits, isolation, draft, reveal, undo, recovery, browser tab, Markdown and image zoom: passed');
   } finally {
     await app?.close();
     fs.rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });

@@ -1,11 +1,41 @@
-// 파일을 열자마자 실행되는 HTML. 인앱 브라우저와 세션을 공유하지 않고, 디스크 대신 편집 중인 본문을 준다.
+// 파일을 열자마자 실행되는 HTML. 인앱 브라우저와 세션을 공유하지 않는다.
 import { randomUUID } from "node:crypto";
+import { lstat } from "node:fs/promises";
 import { relative, sep } from "node:path";
 import type { Session, WebContents } from "electron";
+import { isHtmlFile, MAX_HTML_PREVIEW_BYTES } from "@shared/file-limits";
+import { looksBinary } from "./files";
 import { isInsideRel } from "./path-within";
-import { hasHiddenSegment, previewAsset } from "./preview-server";
+import { hasHiddenSegment, openVerifiedFile, previewAsset } from "./preview-server";
 
 export const HTML_PREVIEW_SCHEME = "sudal-html";
+
+// 편집 한도를 넘은 문서는 활성 탭에서만 읽는다. 원문은 IPC를 오가지 않으며 URL 해제 때 함께 버린다.
+export async function readHtmlPreview(file: string): Promise<Uint8Array<ArrayBuffer> | null> {
+  if (!isHtmlFile(file)) return null;
+  // 탭을 여는 도중 파일이 편집 한도 아래로 줄어들 수도 있다.
+  const stat = await lstat(file, { bigint: true }).catch(() => null);
+  if (!stat?.isFile() || stat.size > MAX_HTML_PREVIEW_BYTES) return null;
+  const opened = await openVerifiedFile(file, stat);
+  if (!opened) return null;
+  try {
+    if (opened.stat.size !== stat.size) return null;
+    // 읽는 중에 파일이 커지더라도 최초 확인한 크기까지만 읽는다.
+    const bytes = Buffer.alloc(Number(stat.size));
+    let offset = 0;
+    while (offset < bytes.length) {
+      const { bytesRead } = await opened.handle.read(bytes, offset, bytes.length - offset, offset);
+      if (!bytesRead) return null;
+      offset += bytesRead;
+    }
+    return looksBinary(bytes) ? null : bytes;
+  } catch {
+    // 읽는 중 삭제되거나 접근이 거부된 경우에도 OS 오류를 IPC로 내보내지 않는다.
+    return null;
+  } finally {
+    await opened.handle.close().catch(() => {});
+  }
+}
 
 export function protectHtmlPreview(contents: WebContents): void {
   contents.setWebRTCIPHandlingPolicy("disable_non_proxied_udp");
@@ -29,7 +59,7 @@ export function protectHtmlPreview(contents: WebContents): void {
 
 interface Preview {
   url: string;
-  text: string;
+  body: string | Uint8Array<ArrayBuffer>;
   contentType: string;
   root: string | null;
 }
@@ -42,7 +72,7 @@ export class HtmlPreviews {
     return this.epoch;
   }
 
-  create(root: string, file: string, text: string): string {
+  create(root: string, file: string, body: Preview["body"]): string {
     const id = randomUUID();
     const rel = relative(root, file);
     // 저장소 밖 문서도 본문은 볼 수 있지만 주변 파일을 자동으로 읽지는 않는다.
@@ -50,7 +80,7 @@ export class HtmlPreviews {
     const path = local ? rel.split(sep).map(encodeURIComponent).join("/") : "index.html";
     const url = `${HTML_PREVIEW_SCHEME}://${id}/${path}`;
     const contentType = /\.xhtml$/i.test(file) ? "application/xhtml+xml" : "text/html";
-    this.pages.set(id, { url, text, contentType, root: local ? root : null });
+    this.pages.set(id, { url, body, contentType, root: local ? root : null });
     return url;
   }
 
@@ -80,7 +110,7 @@ export class HtmlPreviews {
           `script-src 'unsafe-inline' ${source}`, `style-src 'unsafe-inline' ${source}`,
           `img-src data: blob: ${source}`, `font-src data: ${source}`, `media-src data: blob: ${source}`,
         ];
-        return new Response(page.text, { headers: {
+        return new Response(page.body, { headers: {
           "Content-Type": `${page.contentType}; charset=utf-8`,
           // CSP로 제한되지 않는 WebRTC, DNS 미리 찾기 등도 문서의 연결 정책으로 차단한다.
           "Connection-Allowlist": "(response-origin)",
