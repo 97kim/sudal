@@ -686,8 +686,10 @@ export interface FileViewDto {
   relPath: string;
   /** 현재 디스크 내용. 없거나(삭제) 바이너리/너무 크면 null. */
   content: string | null;
-  /** HEAD 버전. 추적 중이고 HEAD 에 있을 때만. 새 파일이면 null. */
+  /** HEAD 버전. 크기·형식 때문에 비교를 생략한 경우도 null. */
   headContent: string | null;
+  /** Git에서 HEAD에 없는 경로로 확인한 경우에만 true. */
+  added?: boolean;
   size: number;
   missing: boolean;
   binary: boolean;
@@ -1080,8 +1082,9 @@ export interface SudalApi {
   };
   files: {
     /** 절대 경로 또는 cwd 기준 상대 경로의 파일을 읽는다 (현재 내용 + HEAD 내용). */
-    read(cwd: string, path: string): Promise<FileViewDto>;
-    previewHtml(cwd: string, path: string, text: string): Promise<string>;
+    read(cwd: string, path: string, mode?: "editor"): Promise<FileViewDto>;
+    /** 큰 HTML의 경우 null을 보내 main에서 저장된 파일을 직접 제공한다. */
+    previewHtml(cwd: string, path: string, text: string | null): Promise<string>;
     releaseHtmlPreview(url: string): void;
     /**
      * 파일을 저장한다. expectedMtimeMs 가 있고 디스크의 mtime 이 다르면(밖에서 바뀜) force 없이는 conflict 로 거부한다.

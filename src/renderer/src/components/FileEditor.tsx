@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { HTML_PREVIEW_PARTITION, type FileViewDto } from "@shared/ipc";
+import { isHtmlFile, MAX_EDITOR_DRAFT_CHARS, MAX_FILE_BYTES, MAX_HTML_EDIT_BYTES, MAX_HTML_PREVIEW_BYTES } from "@shared/file-limits";
 import { formatCodeAttachment } from "@shared/attachments";
 import { CodeEditor } from "./CodeEditor";
 import { buildDiff } from "./FileViewer";
@@ -54,12 +55,13 @@ export function FileEditor({
   const [saveMsg, setSaveMsg] = useState<{ ok: true } | { ok: false; text: string } | null>(null);
   const [conflict, setConflict] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
-  // 마크다운과 HTML은 미리보기로 열고, "편집" 으로 전환한다. 에디터는 숨겨 둘 뿐 내리지 않아 전환해도 커서·undo 가 남는다.
+  // HTML은 편집을 처음 요청할 때 CodeMirror를 만든다. 그 뒤에는 숨기기만 해서 커서·undo를 유지한다.
   const isMarkdown = /\.(md|markdown|mdx)$/i.test(path);
   const filePath = file?.path;
   const docBase = useMemo(() => (filePath ? { cwd, file: filePath } : undefined), [cwd, filePath]);
-  const [view, setView] = useState<"preview" | "edit">(reveal ? "edit" : "preview");
-  const isHtml = /\.(html?|xhtml)$/i.test(path);
+  const [selectedView, setView] = useState<"preview" | "edit" | null>(reveal ? "edit" : null);
+  const view = selectedView ?? "preview";
+  const isHtml = isHtmlFile(path);
   const canPreview = isMarkdown || (isHtml && !file?.missing);
   const previewing = canPreview && view === "preview";
   const [attachNonce, setAttachNonce] = useState(0);
@@ -119,33 +121,48 @@ export function FileEditor({
     cbs.current.onDirtyChange(d);
   }, []);
 
+  // 외부에서 삭제·바이너리 교체·용량 초과가 일어나도 이미 편집 중이던 초안은 계속 편집하고 복구할 수 있다.
+  // HEAD는 처음부터 삭제된 파일을 복원할 때만 편집의 기준으로 쓴다.
+  const diskText = file?.content ?? (file?.missing && file.mtimeMs === null ? file.headContent : null);
+  const editable = !!file && (dirty || diskText !== null);
+  const mountEditor = editable && (!isHtml || selectedView !== null);
+  // 보기만 한 HTML은 탭에 돌아올 때 크기와 내용을 다시 읽는다. 초안과 이미 연 편집기의 undo는 보존한다.
+  const deferRead = isHtml && !visible && !mountEditor && !dirty && !getEditorDraft(path);
   useEffect(() => {
     let alive = true;
     setFile(null);
     setError(null);
     setConflict(false);
+    if (deferRead) {
+      setView(null);
+      setInitialDoc("");
+      setText("");
+      textRef.current = "";
+      return;
+    }
     window.sudal.files
-      .read(cwd, path)
+      .read(cwd, path, "editor")
       .then((f) => {
         if (!alive) return;
         setFile(f);
-        // 삭제된 HTML을 편집해 복원해도 저장 직후 미리보기로 전환하지 않는다.
-        if (isHtml && f.missing) setView("edit");
-        const disk = f.content ?? f.headContent ?? "";
         // 패널을 접거나 다른 탭·화면에 갔다 와서 다시 마운트된 것이면 미저장 본문을 되살린다.
         const draft = getEditorDraft(path);
-        if (draft && draft.text !== disk) {
+        // 삭제된 HTML을 실제로 복원할 본문이 있을 때만 편집 모드로 전환한다.
+        if (isHtml && f.missing && (draft || f.headContent !== null)) setView("edit");
+        // 본문을 읽을 수 없는 null과 빈 문자열 초안을 구분한다. HEAD가 같아도 실제 파일은 삭제됐을 수 있다.
+        if (draft && draft.text !== f.content) {
           setInitialDoc(draft.text);
           setText(draft.text);
           textRef.current = draft.text;
           setDirty(true);
           // 편집을 시작한 뒤 디스크가 바뀌었으면(에이전트가 고쳤을 수 있다) 충돌 배너로 알린다 — 저장 때가 아니라 지금.
           // 저장의 충돌 검사는 편집의 바탕 버전(draft 의 mtime·크기)을 기준으로 해야 ⌘S 가 외부 변경을 조용히 덮어쓰지 않는다.
-          if (draft.mtimeMs !== f.mtimeMs || draft.size !== f.size) {
+          if (draft.mtimeMs !== f.mtimeMs || draft.size !== (f.missing ? null : f.size) || f.binary || f.tooLarge) {
             setConflict(true);
             setFile({ ...f, mtimeMs: draft.mtimeMs, size: draft.size ?? f.size });
           }
         } else {
+          const disk = f.content ?? f.headContent ?? "";
           setEditorDraft(path, null);
           setInitialDoc(disk);
           setText(disk);
@@ -157,16 +174,18 @@ export function FileEditor({
     return () => {
       alive = false;
     };
-  }, [cwd, path, reloadKey, setDirty, isHtml]);
+  }, [cwd, path, reloadKey, setDirty, isHtml, deferRead]);
 
   const save = useCallback(
     async (force = false): Promise<boolean> => {
-      if (!file || saving) return false;
+      if (!file || !editable || saving) return false;
+      // 복구된 초안은 명시적으로 덮어쓸 때만 외부 변경을 대체한다. 삭제된 파일은 다시 만들 수 있다.
+      if (conflict && !force && !file.missing) return false;
       setSaving(true);
       setSaveMsg(null);
       const saved = text; // 저장하는 본문. 응답이 올 때까지 더 칠 수 있다.
       const r = await window.sudal.files.write(cwd, file.path, saved, {
-        expectedMtimeMs: file.mtimeMs,
+        expectedMtimeMs: file.missing ? null : file.mtimeMs,
         expectedSize: file.missing ? null : file.size,
         force,
       });
@@ -177,7 +196,7 @@ export function FileEditor({
         setSaveMsg({ ok: true });
         setTimeout(() => setSaveMsg(null), 1500);
         // 에디터는 그대로 두고(커서·undo 유지) 메타만 갱신: mtime·크기·저장한 내용. HEAD 는 저장으로 바뀌지 않는다.
-        setFile((f) => (f ? { ...f, content: saved, mtimeMs: r.mtimeMs, size, missing: false } : f));
+        setFile((f) => (f ? { ...f, content: saved, mtimeMs: r.mtimeMs, size, missing: false, tooLarge: false, binary: false, image: undefined } : f));
         // 저장 중에 본문이 바뀌었으면(더 쳤거나, 실행 취소로 원래대로 돌아갔거나) 그건 디스크와 다른 미저장 상태다.
         // 실행 취소로 원본과 같아진 경우 onChange 는 dirty 를 껐으므로 여기서 다시 켜야 한다 — 안 켜면 닫을 때 확인 없이 사라진다.
         const latest = textRef.current;
@@ -186,13 +205,13 @@ export function FileEditor({
         setEditorDraft(path, stillDirty ? { text: latest, mtimeMs: r.mtimeMs, size } : null);
         // 브라우저 탭으로 보고 있던 HTML 이면 저장한 내용을 바로 보여 준다
         if (previewUrl.current) window.dispatchEvent(new CustomEvent("sudal:browser-reload", { detail: previewUrl.current }));
-        return true;
+        return !stillDirty;
       }
       if (r.conflict) setConflict(true);
       else setSaveMsg({ ok: false, text: r.error });
       return false;
     },
-    [cwd, path, file, text, saving, setDirty],
+    [cwd, path, file, editable, text, saving, conflict, setDirty],
   );
 
   useEffect(() => {
@@ -205,14 +224,14 @@ export function FileEditor({
     [file, text],
   );
   const hasDiff = diff !== null && (diff.added > 0 || diff.deleted > 0);
-  const editable = !!file && !file.binary && !file.tooLarge && (file.content !== null || file.headContent !== null);
-  /** 디스크(없으면 HEAD)의 본문. dirty 는 이것과 비교한다. 저장하면 file.content 가 갱신되어 같이 바뀐다. */
-  const diskText = file ? (file.content ?? file.headContent ?? "") : "";
-  const status = !file || file.image
+  const tooLarge = file?.tooLarge && !editable;
+  const largeHtml = tooLarge && isHtml && isHtmlFile(file.path) && !file.binary;
+  const previewOnly = largeHtml && file.size <= MAX_HTML_PREVIEW_BYTES;
+  const status = !file || file.image || file.tooLarge || file.size > MAX_FILE_BYTES
     ? null
     : file.missing && file.headContent !== null
       ? { kind: "deleted" as const, cls: "bg-err-bg text-err" }
-      : file.headContent === null && !file.missing
+      : file.added && !file.missing
         ? { kind: "added" as const, cls: "bg-ok-bg text-ok" }
         : hasDiff
           ? { kind: "modified" as const, cls: "bg-warn-bg text-warn" }
@@ -225,6 +244,12 @@ export function FileEditor({
           {file?.relPath ?? path}
         </span>
         {status && <span className={`label rounded px-1.5 py-0.5 ${status.cls}`}>{t(`panel.editor.status.${status.kind}`)}</span>}
+        {previewOnly && (
+          <span data-html-preview-only className="shrink-0 text-muted"
+            title={t("panel.editor.htmlEditLimit", { size: MAX_HTML_EDIT_BYTES / 1024 / 1024 })}>
+            {t("panel.editor.previewOnly")}
+          </span>
+        )}
         {hasDiff && (
           <span className="mono text-[10.5px]">
             <span className="text-ok">+{diff!.added}</span> <span className="text-err">−{diff!.deleted}</span>
@@ -235,7 +260,7 @@ export function FileEditor({
             {(["preview", "edit"] as const).map((v) => (
               <button
                 key={v}
-                onClick={() => setView(v)}
+                onClick={() => { if (v !== view) setView(v); }}
                 className={`px-2 py-0.5 ${view === v ? "bg-panel-2 text-fg" : "text-muted hover:text-fg"}`}
                 data-md-view={isMarkdown ? v : undefined}
                 data-html-view={isHtml ? v : undefined}
@@ -289,7 +314,7 @@ export function FileEditor({
             {saveMsg.ok ? t("panel.editor.saved") : saveMsg.text}
           </span>
         )}
-        <button
+        {!largeHtml && <button
           onClick={() => void save()}
           disabled={!editable || !dirty || saving}
           className="flex items-center gap-1 rounded-md bg-primary px-2 py-0.5 font-medium text-on-primary hover:bg-primary-hover disabled:opacity-40"
@@ -298,16 +323,22 @@ export function FileEditor({
         >
           <Icon name="check" size={11} />
           {saving ? t("panel.editor.saving") : t("common.save")}
-        </button>
+        </button>}
       </div>
+      {dirty && text.length > MAX_EDITOR_DRAFT_CHARS && (
+        <div className="border-b border-warn/40 bg-warn-bg px-3 py-1.5 text-[11.5px] text-warn" role="alert" data-draft-too-large>
+          {t("panel.editor.draftTooLarge")}
+        </div>
+      )}
       {conflict && (
         <div className="flex flex-wrap items-center gap-2 border-b border-err/40 bg-err-bg px-3 py-1.5 text-[11.5px] text-err" data-conflict>
           <Icon name="alert" size={12} />
           <span className="min-w-0 basis-[calc(100%-24px)]">{t("panel.editor.conflict")}</span>
-          <button onClick={() => void save(true)} className="shrink-0 rounded border border-err/40 px-2 py-0.5 hover:bg-err/10" data-conflict-overwrite>
+          <button disabled={saving} onClick={() => void save(true)} className="shrink-0 rounded border border-err/40 px-2 py-0.5 hover:bg-err/10" data-conflict-overwrite>
             {t("panel.editor.overwrite")}
           </button>
           <button
+            disabled={saving}
             onClick={() => {
               setConflict(false);
               setEditorDraft(path, null); // "디스크 내용으로" 는 내 편집을 버리는 것 — 되살리지 않는다
@@ -323,13 +354,16 @@ export function FileEditor({
       <div className="min-h-0 flex-1 overflow-hidden bg-inset">
         {error && <Empty>{t("panel.editor.readFailed", { error })}</Empty>}
         {!error && !file && <Empty>{t("common.loading")}</Empty>}
-        {file && file.missing && file.headContent === null && <Empty>{t("panel.editor.noFile")}</Empty>}
-        {file && file.image && <ImagePreview src={file.image.dataUrl} mime={file.image.mime} size={file.size} />}
-        {file && file.binary && !file.image && !file.tooLarge && <Empty>{t("panel.editor.binary")}</Empty>}
-        {file && file.tooLarge && <Empty>{file.binary ? t("panel.editor.imageTooLarge") : t("panel.editor.tooLarge")}</Empty>}
-        {file && editable && (
+        {!editable && file?.missing && <Empty>{t("panel.editor.noFile")}</Empty>}
+        {!editable && file?.image && <ImagePreview src={file.image.dataUrl} mime={file.image.mime} size={file.size} />}
+        {!editable && file?.binary && !file.image && !file.tooLarge && <Empty>{t("panel.editor.binary")}</Empty>}
+        {tooLarge && !previewOnly && (
+          <Empty>{largeHtml ? t("panel.editor.htmlTooLarge", { size: MAX_HTML_PREVIEW_BYTES / 1024 / 1024 })
+            : file.binary ? t("panel.editor.imageTooLarge") : t("panel.editor.tooLarge")}</Empty>
+        )}
+        {file && (editable || previewOnly) && (
           <div className="flex h-full flex-col">
-            {file.missing && (
+            {file.missing && !dirty && (
               <div className="border-b border-line px-3 py-1.5 text-[11px] text-muted">
                 {t("panel.editor.deletedFile")}
               </div>
@@ -339,10 +373,10 @@ export function FileEditor({
                 <Markdown text={text} variant="doc" base={docBase} />
               </div>
             )}
-            {isHtml && previewing && visible && (
-              <HtmlPreview cwd={cwd} path={file.path} text={text} />
+            {isHtml && (previewOnly || previewing) && visible && (
+              <HtmlPreview cwd={cwd} path={file.path} text={previewOnly ? null : text} />
             )}
-            <div className={`min-h-0 flex-1 ${previewing ? "hidden" : ""}`}>
+            {mountEditor && <div className={`min-h-0 flex-1 ${previewing ? "hidden" : ""}`}>
               <CodeEditor
                 key={file.path}
                 path={file.path}
@@ -363,7 +397,7 @@ export function FileEditor({
                 }}
                 onSave={() => void save()}
               />
-            </div>
+            </div>}
           </div>
         )}
       </div>
@@ -371,7 +405,7 @@ export function FileEditor({
   );
 }
 
-function HtmlPreview({ cwd, path, text }: { cwd: string; path: string; text: string }) {
+function HtmlPreview({ cwd, path, text }: { cwd: string; path: string; text: string | null }) {
   const { t } = useTranslation();
   const ref = useRef<HTMLWebViewElement>(null);
   const [preview, setPreview] = useState<{ src: string; fail: () => void } | null>();
@@ -415,7 +449,7 @@ function HtmlPreview({ cwd, path, text }: { cwd: string; path: string; text: str
   }, [preview]);
 
   if (preview === undefined) return <Empty>{t("common.loading")}</Empty>;
-  if (preview === null) return <Empty>{t("panel.editor.htmlPreviewFailed")}</Empty>;
+  if (preview === null) return <Empty>{t(text === null ? "panel.editor.largeHtmlPreviewFailed" : "panel.editor.htmlPreviewFailed")}</Empty>;
   return (
     <webview
       key={preview.src}

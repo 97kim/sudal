@@ -1,8 +1,9 @@
 // 에디터 패널의 열린 파일 목록 — 채팅 탭(tabId)마다 따로. ChatView 가 탭마다 다시 마운트되므로 컴포넌트 밖에 둔다.
 import { useEffect, useState } from "react";
 import type { TFunction } from "i18next";
-import { kvGet, kvSet } from "./kv-store";
+import { kvGet, kvKeys, kvSet } from "./kv-store";
 import { isAbsoluteAny, isUnderAny, joinAny, relativeAny, samePath } from "@shared/any-path";
+import { EDITOR_DRAFT_PREFIX, isEditorDraftKey, MAX_EDITOR_DRAFT_CHARS } from "@shared/file-limits";
 
 export interface EditorTabsState {
   files: string[];
@@ -32,11 +33,13 @@ const listeners = new Set<() => void>();
 export const MAX_EDITOR_FILES = 12;
 
 // ===== 디스크 보존 =====
-// 열린 파일 목록과 미저장 본문을 kv-store(main 의 renderer-state.json) 에 둔다(앱 종료·충돌 뒤 다시 열면 그대로). reveal 은 일회성이라 제외.
+// 열린 파일 목록과 미저장 본문을 kv-store에 둔다. reveal은 일회성이라 제외.
 // 처음 접근할 때 한 번 읽고, 바뀌면 잠깐 모아서 쓴다. main 은 받는 즉시 파일에 쓰므로 그 뒤 앱이 죽어도 남는다.
 const EDITOR_STORAGE_KEY = "editorTabs.v1";
-/** 파일 뷰어 상한(1MB)과 같다 — 그보다 큰 초안은 메모리에만 둔다. */
-const DRAFT_MAX_CHARS = 1_000_000;
+type StoredDraft = Omit<EditorDraft, "text"> & ({ text: string } | { bodyKey: string });
+// JSON에서 한 글자가 최대 6자로 이스케이프돼도 탭 목록과 함께 4MB 키에 들어가도록 한다.
+const INLINE_DRAFT_BUDGET = 512 * 1024;
+const bodyKeys = new Map<string, string>();
 const SAVE_DELAY_MS = 300;
 let loaded = false;
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -49,9 +52,17 @@ function ensureLoaded() {
   try {
     const j = JSON.parse(raw) as {
       states?: Record<string, Partial<EditorTabsState>>;
-      drafts?: Record<string, Partial<EditorDraft>>;
+      drafts?: Record<string, StoredDraft>;
       browserUrls?: Record<string, unknown>;
     };
+    for (const [p, d] of Object.entries(j.drafts ?? {})) {
+      if (!d || typeof d !== "object") continue;
+      const key = "bodyKey" in d && typeof d.bodyKey === "string" && isEditorDraftKey(d.bodyKey) ? d.bodyKey : null;
+      const text = key ? kvGet(key) : "text" in d ? d.text : null;
+      if (typeof text !== "string") continue;
+      if (key) bodyKeys.set(p, key);
+      drafts.set(p, { text, mtimeMs: typeof d.mtimeMs === "number" ? d.mtimeMs : null, size: typeof d.size === "number" ? d.size : null });
+    }
     for (const [tabId, st] of Object.entries(j.states ?? {})) {
       const files = Array.isArray(st.files) ? st.files.filter((f): f is string => typeof f === "string") : [];
       if (files.length === 0) continue;
@@ -60,13 +71,9 @@ function ensureLoaded() {
         active: typeof st.active === "string" && files.includes(st.active) ? st.active : files[0],
         visible: st.visible !== false,
         maximized: st.maximized === true,
-        dirty: Array.isArray(st.dirty) ? st.dirty.filter((f): f is string => typeof f === "string" && files.includes(f)) : [],
+        dirty: Array.isArray(st.dirty) ? st.dirty.filter((f): f is string => typeof f === "string" && files.includes(f) && drafts.has(f)) : [],
         reveal: null,
       });
-    }
-    for (const [p, d] of Object.entries(j.drafts ?? {})) {
-      if (!d || typeof d.text !== "string") continue;
-      drafts.set(p, { text: d.text, mtimeMs: typeof d.mtimeMs === "number" ? d.mtimeMs : null, size: typeof d.size === "number" ? d.size : null });
     }
     for (const [key, u] of Object.entries(j.browserUrls ?? {})) {
       if (typeof u === "string" && /^https?:\/\//i.test(u)) browserUrls.set(key, u);
@@ -77,10 +84,29 @@ function ensureLoaded() {
 }
 
 function persistNow() {
+  const draftsOut: Record<string, StoredDraft> = Object.create(null);
+  const keep = new Set<string>();
+  let remaining = INLINE_DRAFT_BUDGET;
+  for (const [p, d] of drafts) {
+    if (d.text.length > MAX_EDITOR_DRAFT_CHARS) continue;
+    if (d.text.length <= remaining) {
+      draftsOut[p] = d;
+      remaining -= d.text.length;
+    } else {
+      // 본문을 먼저 기록하고 탭 목록에는 참조만 둔다. 내용이 같으면 kvSet은 IPC를 보내지 않는다.
+      const bodyKey = bodyKeys.get(p) ?? EDITOR_DRAFT_PREFIX + crypto.randomUUID();
+      bodyKeys.set(p, bodyKey);
+      keep.add(bodyKey);
+      kvSet(bodyKey, d.text);
+      draftsOut[p] = { bodyKey, mtimeMs: d.mtimeMs, size: d.size };
+    }
+  }
   const statesOut: Record<string, Omit<EditorTabsState, "reveal">> = {};
-  for (const [tabId, st] of states) if (st.files.length > 0) statesOut[tabId] = { files: st.files, active: st.active, visible: st.visible, maximized: st.maximized, dirty: st.dirty };
-  const draftsOut: Record<string, EditorDraft> = {};
-  for (const [p, d] of drafts) if (d.text.length <= DRAFT_MAX_CHARS) draftsOut[p] = d;
+  for (const [tabId, st] of states) {
+    if (!st.files.length) continue;
+    const dirty = st.dirty.filter(p => Object.hasOwn(draftsOut, p));
+    statesOut[tabId] = { files: st.files, active: st.active, visible: st.visible, maximized: st.maximized, dirty };
+  }
   // 아직 열려 있는 브라우저 탭의 주소만 남긴다(닫은 탭의 주소가 쌓이지 않게)
   const open = new Set<string>();
   for (const st of states.values()) for (const f of st.files) open.add(f);
@@ -88,6 +114,9 @@ function persistNow() {
   for (const [key, u] of browserUrls) if (open.has(key)) urlsOut[key] = u;
   const empty = Object.keys(statesOut).length === 0 && Object.keys(draftsOut).length === 0 && Object.keys(urlsOut).length === 0;
   kvSet(EDITOR_STORAGE_KEY, empty ? null : JSON.stringify({ states: statesOut, drafts: draftsOut, browserUrls: urlsOut }));
+  // 저장·버리기·축소 뒤에는 새 목록을 기록한 다음에만 이전 본문을 지운다.
+  for (const [p, key] of bodyKeys) if (!keep.has(key)) bodyKeys.delete(p);
+  for (const key of kvKeys(EDITOR_DRAFT_PREFIX)) if (!keep.has(key)) kvSet(key, null);
 }
 
 function scheduleSave() {

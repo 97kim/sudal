@@ -73,7 +73,7 @@ import { handoffBriefPrompt, handoffNotePermission, NOTE_FILE } from "@shared/ha
 import { lastReplyText } from "@shared/session-state";
 import { parseCron } from "@shared/cron";
 import { PreviewServer } from "./preview-server";
-import { HTML_PREVIEW_SCHEME, HtmlPreviews, protectHtmlPreview } from "./html-preview";
+import { HTML_PREVIEW_SCHEME, HtmlPreviews, protectHtmlPreview, readHtmlPreview } from "./html-preview";
 import { browserNetFailures, clearBrowserNetFailures, lockBrowserPermissions, watchBrowserNetwork } from "./browser-net";
 import { browserConsoleLines, watchBrowserConsole } from "./browser-console";
 import type { BrowserRect, KeyInput } from "@shared/browser-control";
@@ -3299,27 +3299,29 @@ function registerIpc() {
       return { ok: false, error: e instanceof Error ? e.message : String(e) };
     }
   });
-  ipcMain.handle(IPC.fileRead, async (_e, cwd: string, path: string) => {
+  ipcMain.handle(IPC.fileRead, async (_e, cwd: string, path: string, mode?: "editor") => {
     if (typeof cwd !== "string" || typeof path !== "string") throw new Error(mt("main.error.badArgs"));
     if (!isKnownCwd(cwd)) throw new Error(unknownCwd());
-    return readFileView(cwd, path, await cliDiscovery().buildEnv());
+    return readFileView(cwd, path, await cliDiscovery().buildEnv(), mode);
   });
-  ipcMain.handle(IPC.htmlPreview, async (event, cwd: string, path: string, text: string) => {
-    if (typeof cwd !== "string" || typeof path !== "string" || typeof text !== "string") throw new Error(mt("main.error.badArgs"));
+  ipcMain.handle(IPC.htmlPreview, async (event, cwd: string, path: string, text: string | null) => {
+    if (!isMainFrame(event) || typeof cwd !== "string" || typeof path !== "string" || (text !== null && typeof text !== "string"))
+      throw new Error(mt("main.error.badArgs"));
     if (!isKnownCwd(cwd)) throw new Error(unknownCwd());
     const generation = htmlPreviews.generation;
     const [root, file] = await Promise.all([
       repoRoot(cwd, await cliDiscovery().buildEnv()),
       realish(resolve(cwd, path)),
     ]);
+    const body = text ?? await readHtmlPreview(file);
     // 창이 닫히거나 새로고침된 뒤에는 정리할 렌더러가 없으므로 URL을 만들지 않는다.
-    if (!event.senderFrame || generation !== htmlPreviews.generation) throw new Error(mt("main.error.previewArtifactUnavailable"));
+    if (body === null || !event.senderFrame || generation !== htmlPreviews.generation) throw new Error(mt("main.error.previewArtifactUnavailable"));
     if (!htmlPreviewSession) {
       const partition = session.fromPartition(HTML_PREVIEW_PARTITION);
       htmlPreviews.install(partition);
       htmlPreviewSession = partition;
     }
-    return htmlPreviews.create(root, file, text);
+    return htmlPreviews.create(root, file, body);
   });
   ipcMain.on(IPC.releaseHtmlPreview, (_e, url: unknown) => {
     if (typeof url === "string") htmlPreviews.release(url);

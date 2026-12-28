@@ -2,17 +2,26 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { hydrateKv, kvGet } from "./kv-store";
+import { EDITOR_DRAFT_PREFIX, isEditorDraftKey, MAX_EDITOR_DRAFT_CHARS, MAX_HTML_EDIT_BYTES } from "@shared/file-limits";
 
 test("에디터 탭·미저장 본문은 kv-store 에서 복원되고, 바뀌면 다시 저장된다", async () => {
   const writes: [string, string | null][] = [];
+  const oldKey = EDITOR_DRAFT_PREFIX + crypto.randomUUID();
+  const restored = "x".repeat(2 * 1024 * 1024);
   hydrateKv(
     {
+      [oldKey]: restored,
       "editorTabs.v1": JSON.stringify({
         states: {
           t1: { files: ["/r/a.ts", "/r/b.ts"], active: "/r/b.ts", visible: true, dirty: ["/r/b.ts", "/r/not-open.ts"] },
           empty: { files: [] },
+          big: { files: ["page.html", "lost.html"], dirty: ["page.html", "lost.html"] },
         },
-        drafts: { "/r/b.ts": { text: "draft b", mtimeMs: 5, size: 7 }, "/r/bad.ts": { text: 123 } },
+        drafts: {
+          "/r/b.ts": { text: "draft b", mtimeMs: 5, size: 7 }, "/r/bad.ts": { text: 123 },
+          "page.html": { bodyKey: oldKey, mtimeMs: 10, size: 2 },
+          "lost.html": { bodyKey: EDITOR_DRAFT_PREFIX + crypto.randomUUID() },
+        },
       }),
     },
     (k, v) => writes.push([k, v]),
@@ -27,6 +36,8 @@ test("에디터 탭·미저장 본문은 kv-store 에서 복원되고, 바뀌면
   assert.deepEqual(m.getEditorTabs("empty").files, []);
   assert.deepEqual(m.getEditorDraft("/r/b.ts"), { text: "draft b", mtimeMs: 5, size: 7 });
   assert.equal(m.getEditorDraft("/r/bad.ts"), null, "모양이 틀린 초안은 버린다");
+  assert.deepEqual(m.getEditorTabs("big").dirty, ["page.html"], "본문이 없으면 미저장 표시도 복원하지 않는다");
+  assert.deepEqual(m.getEditorDraft("page.html"), { text: restored, mtimeMs: 10, size: 2 });
 
   // 바꾸면 잠깐 뒤 저장된다(flush 로 지금)
   m.openEditorFile("t2", "/r/c.ts");
@@ -37,11 +48,30 @@ test("에디터 탭·미저장 본문은 kv-store 에서 복원되고, 바뀌면
   assert.equal(saved.drafts["/r/c.ts"].text, "typing c");
   assert.equal("reveal" in saved.states.t2, false);
   assert.ok(writes.some(([k]) => k === "editorTabs.v1"), "main 으로 쓰기가 나간다");
-  // 1MB 를 넘는 초안은 메모리에만
-  m.setEditorDraft("/r/huge.ts", { text: "x".repeat(1_000_001), mtimeMs: null, size: null });
+  // 이스케이프가 많은 4MB 초안을 추가해도 기존 탭·초안을 매번 직렬화하지 않는다.
+  const huge = "/r/huge.html";
+  const text = '"'.repeat(MAX_HTML_EDIT_BYTES);
+  m.openEditorFile("big", huge);
+  m.setEditorFileDirty("big", huge, true);
+  m.setEditorDraft(huge, { text, mtimeMs: 1, size: 2 });
   m.flushEditorTabsStorage();
-  assert.equal("/r/huge.ts" in JSON.parse(kvGet("editorTabs.v1")!).drafts, false);
-  assert.ok(m.getEditorDraft("/r/huge.ts"));
+  const raw = kvGet("editorTabs.v1")!;
+  assert.ok(raw.length < 2048);
+  const key = JSON.parse(raw).drafts[huge].bodyKey;
+  assert.ok(isEditorDraftKey(key));
+  assert.equal(kvGet(key), text);
+  assert.ok(!writes.some(([k]) => k === oldKey));
+  m.setEditorDraft(huge, { text: "small", mtimeMs: 1, size: 2 });
+  m.flushEditorTabsStorage();
+  assert.equal(kvGet(key), null);
+  assert.equal(JSON.parse(kvGet("editorTabs.v1")!).drafts[huge].text, "small");
+  m.setEditorDraft(huge, { text: "x".repeat(MAX_EDITOR_DRAFT_CHARS + 1), mtimeMs: 1, size: 2 });
+  m.flushEditorTabsStorage();
+  assert.deepEqual(JSON.parse(kvGet("editorTabs.v1")!).states.big.dirty, ["page.html"]);
+  assert.ok(m.getEditorDraft(huge));
+  m.forgetEditorTabs("big");
+  m.flushEditorTabsStorage();
+  assert.equal(kvGet(oldKey), null);
   // 탭 삭제 → 그 탭만 편집 중이던 초안도 사라진다
   m.setEditorFileDirty("t2", "/r/c.ts", true);
   m.forgetEditorTabs("t2");

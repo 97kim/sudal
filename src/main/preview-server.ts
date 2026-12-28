@@ -84,7 +84,7 @@ async function checkDirectoryChain(chain: DirectoryStamp[], root: string): Promi
   return retry ? "retry" : "stable";
 }
 
-async function openVerifiedFile(file: string, expected: FileIdentity): Promise<{ handle: FileHandle; stat: BigIntStats } | null> {
+export async function openVerifiedFile(file: string, expected: FileIdentity): Promise<{ handle: FileHandle; stat: BigIntStats } | null> {
   let handle: FileHandle | undefined;
   try {
     // NOFOLLOW guards the leaf where supported. NONBLOCK avoids waiting on a

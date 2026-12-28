@@ -3,7 +3,50 @@ import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { HtmlPreviews } from "./html-preview";
+import { MAX_HTML_EDIT_BYTES, MAX_HTML_PREVIEW_BYTES } from "@shared/file-limits";
+import { HtmlPreviews, readHtmlPreview } from "./html-preview";
+
+test("큰 HTML은 16MB까지 동일한 격리 정책으로 미리 보고 URL 해제 후에는 읽지 못한다", async t => {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "sudal-large-html-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const file = join(root, "large.html");
+  const data = Buffer.alloc(16 * 1024 * 1024, 32);
+  data.write("<p>끝</p>", data.length - Buffer.byteLength("<p>끝</p>"));
+  writeFileSync(file, data);
+  const body = await readHtmlPreview(file);
+  assert.ok(body);
+  assert.equal(body.byteLength, MAX_HTML_PREVIEW_BYTES);
+  const pages = new HtmlPreviews();
+  const url = pages.create(root, file, body);
+  writeFileSync(file, "replaced");
+  const response = await pages.respond(new Request(url));
+  assert.match(response.headers.get("content-security-policy")!, /sandbox allow-scripts; default-src 'none'/);
+  assert.equal(response.headers.get("connection-allowlist"), "(response-origin)");
+  assert.ok(data.equals(new Uint8Array(await response.arrayBuffer())));
+  pages.release(url);
+  assert.equal((await pages.respond(new Request(url))).status, 404);
+});
+
+test("미리보기 도중 파일이 작아져도 읽고 삭제된 파일과 한도 초과, 바이너리, 폴더와 다른 형식은 거부한다", async t => {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), "sudal-large-html-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const file = join(root, "index.HTM");
+  assert.equal(await readHtmlPreview(file), null);
+  writeFileSync(file, "");
+  assert.equal((await readHtmlPreview(file))?.length, 0);
+  writeFileSync(file, Buffer.alloc(MAX_HTML_EDIT_BYTES, 32));
+  assert.equal((await readHtmlPreview(file))?.length, MAX_HTML_EDIT_BYTES);
+  writeFileSync(file, Buffer.alloc(MAX_HTML_EDIT_BYTES + 1));
+  assert.equal(await readHtmlPreview(file), null);
+  writeFileSync(file, Buffer.alloc(MAX_HTML_PREVIEW_BYTES + 1, 32));
+  assert.equal(await readHtmlPreview(file), null);
+  const folder = join(root, "folder.html");
+  mkdirSync(folder);
+  assert.equal(await readHtmlPreview(folder), null);
+  const text = join(root, "other.txt");
+  writeFileSync(text, Buffer.alloc(MAX_HTML_EDIT_BYTES + 1, 32));
+  assert.equal(await readHtmlPreview(text), null);
+});
 
 test("HTML previews serve independent drafts and revoke each URL on close", async () => {
   const pages = new HtmlPreviews();

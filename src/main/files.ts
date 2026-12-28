@@ -3,12 +3,12 @@ import { execFile } from "node:child_process";
 import { promises as fs } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { isHtmlFile, MAX_FILE_BYTES, MAX_HTML_EDIT_BYTES } from "@shared/file-limits";
 import { isInsideRel, isWithin } from "./path-within";
 import type { DirEntryDto, FileViewDto } from "@shared/ipc";
 import { mt } from "./i18n";
 
-/** 이 크기를 넘으면 내용을 보내지 않는다 (렌더러 하이라이트 비용·IPC 페이로드 제한). */
-export const MAX_FILE_BYTES = 1024 * 1024;
+export { MAX_FILE_BYTES };
 /** 이미지 미리보기 상한. data URL 로 IPC 를 타므로 너무 크면 렌더러가 버벅인다. */
 export const MAX_IMAGE_BYTES = 12 * 1024 * 1024;
 
@@ -84,7 +84,7 @@ export async function repoRoot(cwd: string, env: NodeJS.ProcessEnv): Promise<str
   return realish(root ?? cwd);
 }
 
-export async function readFileView(cwd: string, requested: string, env: NodeJS.ProcessEnv): Promise<FileViewDto> {
+export async function readFileView(cwd: string, requested: string, env: NodeJS.ProcessEnv, mode?: "editor"): Promise<FileViewDto> {
   const path = await realish(isAbsolute(requested) ? resolve(requested) : resolve(cwd, requested));
   const root = (await git(cwd, ["rev-parse", "--show-toplevel"], env))?.toString().trim() || null;
   const base = root ?? (await realish(cwd));
@@ -112,10 +112,21 @@ export async function readFileView(cwd: string, requested: string, env: NodeJS.P
       out.binary = true;
       if (stat.size > MAX_IMAGE_BYTES) out.tooLarge = true;
       else out.image = { mime: imageMime, dataUrl: `data:${imageMime};base64,${(await fs.readFile(path)).toString("base64")}` };
-    } else if (stat.size > MAX_FILE_BYTES) {
-      out.tooLarge = true;
     } else {
+      // HTML 편집만 읽기 한도를 늘린다. 변경 검토와 마크다운의 로컬 이미지 조회는 기존 한도를 쓴다.
+      const htmlEditor = mode === "editor" && stat.isFile() && isHtmlFile(requested) && isHtmlFile(path);
+      const limit = htmlEditor ? MAX_HTML_EDIT_BYTES : MAX_FILE_BYTES;
+      if (stat.size > limit) {
+        out.tooLarge = true;
+        return out;
+      }
       const buf = await fs.readFile(path);
+      // 파일 생성 중에 열면 stat과 읽기 사이에 상한을 넘을 수 있다.
+      if (buf.length > limit) {
+        out.size = buf.length;
+        out.tooLarge = true;
+        return out;
+      }
       if (looksBinary(buf)) out.binary = true;
       else out.content = buf.toString("utf8");
     }
@@ -123,10 +134,16 @@ export async function readFileView(cwd: string, requested: string, env: NodeJS.P
     out.missing = true;
   }
 
-  // HEAD 버전: 레포 안의 경로만. 추적 안 하는 새 파일이면 git show 가 실패해 null. 이미지는 diff 를 안 보여 주므로 생략.
-  if (root && !out.image && !imageMimeOf(path) && isInsideRel(relPath)) {
-    const head = await git(root, ["show", `HEAD:${relPath.split("\\").join("/")}`], env);
+  // 큰 HTML을 입력할 때마다 전체 diff를 계산하지 않도록 HEAD도 일반 파일 한도 안에서만 읽는다.
+  if (root && out.size <= MAX_FILE_BYTES && !imageMimeOf(path) && isInsideRel(relPath)) {
+    const gitPath = relPath.split("\\").join("/");
+    const head = await git(root, ["show", `HEAD:${gitPath}`], env);
     if (head && head.length <= MAX_FILE_BYTES && !looksBinary(head)) out.headContent = head.toString("utf8");
+    // git show는 HEAD 본문이 버퍼를 넘거나 Git 자체가 실패해도 null이다.
+    if (mode === "editor" && !head && !out.missing && !out.binary) {
+      const entry = await git(root, ["--literal-pathspecs", "ls-tree", "-z", "HEAD", "--", gitPath], env);
+      out.added = entry?.length === 0;
+    }
   }
   return out;
 }

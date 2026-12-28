@@ -1,9 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { promises as fs } from "node:fs";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
+import { MAX_FILE_BYTES, MAX_HTML_EDIT_BYTES } from "@shared/file-limits";
 import { locateFiles, looksBinary, readFileView, listDirectory, writeFileView } from "./files";
 
 const env = { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" };
@@ -75,6 +77,86 @@ test("readFileView: git 레포가 아니어도 현재 내용은 읽는다", asyn
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("HTML 편집 한도는 4MB이고 변경 검토와 일반 텍스트는 기존 한도를 유지한다", async t => {
+  const dir = repo();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const name = "index.HTML";
+  const file = join(dir, name);
+  writeFileSync(file, "<h1>old</h1>");
+  git(dir, "add", name);
+  git(dir, "commit", "-qm", "html");
+  const read = (path: string) => readFileView(dir, path, env, "editor");
+  writeFileSync(file, "a".repeat(MAX_FILE_BYTES));
+  assert.equal((await read(name)).headContent, "<h1>old</h1>");
+  writeFileSync(file, "b".repeat(MAX_HTML_EDIT_BYTES));
+  const large = await read(name);
+  assert.equal(large.content?.length, 4 * 1024 * 1024);
+  assert.equal(large.tooLarge, false);
+  assert.equal(large.headContent, null);
+  assert.ok(!large.added);
+  assert.equal((await readFileView(dir, name, env)).tooLarge, true);
+  writeFileSync(file, "c".repeat(MAX_HTML_EDIT_BYTES + 1));
+  const preview = await read(name);
+  assert.equal(preview.tooLarge, true);
+  assert.equal(preview.content, null);
+  assert.equal(preview.headContent, null);
+  for (const path of ["x.htm", "x.XHTML", "x.html.txt", "x.md", "x.js"]) {
+    writeFileSync(join(dir, path), "x".repeat(MAX_FILE_BYTES + 1));
+    assert.equal((await read(path)).tooLarge, !["x.htm", "x.XHTML"].includes(path));
+  }
+  writeFileSync(file, Buffer.alloc(MAX_FILE_BYTES + 1));
+  const binary = await read(name);
+  assert.equal(binary.binary, true);
+  assert.equal(binary.content, null);
+});
+
+test("HEAD가 커서 비교할 수 없는 HTML과 실제로 새로 만든 HTML을 구분한다", async t => {
+  const dir = repo();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const name = "large [1].html";
+  writeFileSync(join(dir, name), "a".repeat(3 * MAX_FILE_BYTES));
+  git(dir, "add", "--", name);
+  git(dir, "commit", "-qm", "large HTML");
+  writeFileSync(join(dir, name), "small");
+  writeFileSync(join(dir, "new.htm"), "new");
+  const tracked = await readFileView(dir, name, env, "editor");
+  assert.equal(tracked.headContent, null);
+  assert.ok(!tracked.added);
+  assert.equal((await readFileView(dir, "new.htm", env, "editor")).added, true);
+});
+
+test("HTML 심링크가 일반 파일을 가리키면 1MB 편집 한도를 유지한다", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "wb-html-link-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(join(dir, "note.txt"), "x".repeat(MAX_FILE_BYTES + 1));
+  try {
+    symlinkSync("note.txt", join(dir, "link.html"));
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "EPERM") return t.skip("심링크를 만들 권한이 없음");
+    throw e;
+  }
+  const view = await readFileView(dir, "link.html", env, "editor");
+  assert.ok(view.tooLarge);
+  assert.equal(view.content, null);
+});
+
+test("크기를 확인한 직후 HTML이 커져도 편집 한도를 넘는 본문을 IPC로 보내지 않는다", async t => {
+  const dir = realpathSync.native(mkdtempSync(join(tmpdir(), "wb-growing-html-")));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, "index.html");
+  writeFileSync(path, "<h1>initial</h1>");
+  const stat = fs.stat;
+  t.mock.method(fs, "stat", async (file: string) => {
+    const initial = await stat(file);
+    if (file === path) writeFileSync(path, Buffer.alloc(MAX_HTML_EDIT_BYTES + 1, 32));
+    return initial;
+  });
+  const view = await readFileView(dir, path, env, "editor");
+  assert.equal(view.size, MAX_HTML_EDIT_BYTES + 1);
+  assert.equal(view.tooLarge, true);
+  assert.equal(view.content, null);
 });
 
 test("listDirectory: 폴더 먼저 이름순, .git 제외", async () => {
