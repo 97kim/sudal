@@ -7,6 +7,7 @@ const WAIT_TIMEOUT_MS = 65 * 60_000;
 const POLL_MS = 30_000;
 const RELEASE_PATH = '.github/workflows/release.yml';
 const MAC_JOB = 'build (mac)';
+const WIN_JOB = 'build (win)';
 const RUNNER_UNAVAILABLE = /^The job was not acquired by Runner of type hosted even after multiple attempts\.?$/i;
 // Github가 실제 잡에 표시한 할당 오류만 판별한다. 용량 경고( notice )나
 // 일반적인 "Internal server error" 단독 문자열, timeout, 사용자 취소는 부족하다.
@@ -90,12 +91,17 @@ export async function retryMacRelease({ event, repository }, deps) {
 
     const { total_count, jobs } = await request(runPath + '/attempts/' + run.run_attempt + '/jobs?per_page=100');
     if (!Array.isArray(jobs) || jobs.length !== total_count) return finish('잡 목록을 모두 확인할 수 없어 재시도하지 않습니다.');
-    const macs = jobs.filter(j => j.name === MAC_JOB);
-    // 재실행에서는 성공한 prepare/Windows가 현재 attempt 목록에 없을 수 있다.
+    // 첫 시도에서 Windows 성공을 확인하면 이후 macOS 단독 재시도 목록에서는 빠져도 된다.
+    const windows = jobs.filter(j => j.name === WIN_JOB);
+    if ((run.run_attempt === 1 && windows.length === 0) || windows.length > 1 ||
+        windows.some(j => j.status !== 'completed' || j.conclusion !== 'success')) {
+      return finish('Windows 빌드 성공을 확인할 수 없어 재시도하지 않습니다.');
+    }
     // 함께 실패한 다른 잡은 자동 재시도 범위 밖이므로 멈춘다.
     if (jobs.some(j => j.name !== MAC_JOB && ['failure', 'cancelled', 'timed_out', 'action_required'].includes(j.conclusion))) {
       return finish('macOS 이외의 실패가 있어 수동 확인이 필요합니다.');
     }
+    const macs = jobs.filter(j => j.name === MAC_JOB);
     if (macs.length !== 1 || !isUnassignedMacJob(macs[0])) {
       return finish('macOS 러너 미할당 상태가 아닙니다. 코드/테스트 오류 또는 일반 취소는 재시도하지 않습니다.');
     }

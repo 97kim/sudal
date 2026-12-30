@@ -19,11 +19,11 @@ const mac = {
   runner_id: 0, runner_name: '', steps: [],
   check_run_url: 'https://api.github.com/repos/' + repository + '/check-runs/161921924161',
 };
-const win = { name: 'build (win)', conclusion: 'success' };
+const win = { name: 'build (win)', status: 'completed', conclusion: 'success' };
 const runEvent = { action: 'completed', workflow_run: initial };
 
 function fixture({ successfulAt = 2, jobPatch = {}, annotations = [annotation, notice],
-  otherJobs = [win], event = runEvent, newer = false, manual = false, postError = false } = {}) {
+  otherJobs = [win], retryJobs = otherJobs, event = runEvent, newer = false, manual = false, postError = false } = {}) {
   let attempt = 1;
   let time = 0;
   const calls = [];
@@ -40,10 +40,10 @@ function fixture({ successfulAt = 2, jobPatch = {}, annotations = [annotation, n
         if (manual) attempt++;
         return { workflow_runs: [run(), ...(newer ? [{ ...run(), id: 9, run_number: 77 }] : [])] };
       }
-      if (target.startsWith(path + '/attempts/')) return {
-        total_count: 1 + otherJobs.length,
-        jobs: [{ ...mac, id: mac.id + attempt - 1, ...jobPatch }, ...otherJobs],
-      };
+      if (target.startsWith(path + '/attempts/')) {
+        const jobs = [{ ...mac, id: mac.id + attempt - 1, ...jobPatch }, ...(attempt === 1 ? otherJobs : retryJobs)];
+        return { total_count: jobs.length, jobs };
+      }
       if (target.includes('/annotations?')) return annotations;
       if (method === 'POST') {
         assert.equal(target, root + '/actions/jobs/' + (mac.id + attempt - 1) + '/rerun');
@@ -91,6 +91,30 @@ test('매번 최신 시도의 다른 macOS 잡 ID로 최대 5회만 재실행한
 test('다섯 번째 재실행이 성공하면 정상 종료한다', async () => {
   const f = fixture({ successfulAt: 6 });
   assert.deepEqual(await f.run(), { retries: 5, reason: '릴리스 성공.' });
+});
+
+test('첫 시도에서 Windows 빌드 한 건의 성공을 확인할 수 없으면 재실행하지 않는다', async () => {
+  const prepare = { name: 'prepare', status: 'completed', conclusion: 'success' };
+  for (const otherJobs of [
+    [prepare], [win, win], [{ name: win.name, status: 'completed' }],
+    [{ ...win, conclusion: null }], [{ ...win, conclusion: 'skipped' }],
+    [{ ...win, status: 'in_progress' }], [{ name: win.name, conclusion: 'success' }],
+  ]) {
+    const f = fixture({ otherJobs });
+    assert.equal((await f.run()).retries, 0);
+    assert.ok(!f.calls.some(c => c.method === 'POST'));
+  }
+});
+
+test('Windows 성공을 확인한 뒤에는 macOS만 포함된 재시도도 처리한다', async () => {
+  const f = fixture({ successfulAt: 3, retryJobs: [] });
+  assert.deepEqual(await f.run(), { retries: 2, reason: '릴리스 성공.' });
+});
+
+test('재시도 목록에 Windows 빌드가 다시 나타나면 그 결과도 확인한다', async () => {
+  const f = fixture({ successfulAt: 3, retryJobs: [{ ...win, conclusion: null }] });
+  assert.equal((await f.run()).retries, 1);
+  assert.equal(f.calls.filter(c => c.method === 'POST').length, 1);
 });
 
 test('테스트/컴파일 실패, 일반 취소, 동반 Windows 실패는 재실행하지 않는다', async () => {
