@@ -295,6 +295,8 @@ const api: SudalApi = {
   files: {
     read: (cwd, path, mode) =>
       ipcRenderer.invoke(IPC.fileRead, cwd, path, mode),
+    previewVideo: (cwd, path) => ipcRenderer.invoke(IPC.videoPreview, cwd, path),
+    releaseVideoPreview: (url) => ipcRenderer.send(IPC.releaseVideoPreview, url),
     previewHtml: (cwd, path, text) => ipcRenderer.invoke(IPC.htmlPreview, cwd, path, text),
     releaseHtmlPreview: (url) => ipcRenderer.send(IPC.releaseHtmlPreview, url),
     write: (cwd: string, path: string, content: string, opts) =>

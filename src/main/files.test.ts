@@ -66,6 +66,26 @@ test("readFileView: 새 파일은 HEAD 없음, 삭제된 파일은 missing + HEA
   }
 });
 
+test("삭제된 동영상은 에디터에서 Git LFS 포인터를 편집할 본문으로 복원하지 않는다", async t => {
+  const dir = repo();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const name = "deleted.MP4";
+  const pointer = `version https://git-lfs.github.com/spec/v1
+oid sha256:${"0".repeat(64)}
+size 1024
+`;
+  writeFileSync(join(dir, name), pointer);
+  git(dir, "add", name);
+  git(dir, "commit", "-qm", "video");
+  unlinkSync(join(dir, name));
+  const view = await readFileView(dir, name, env, "editor");
+  assert.equal(view.missing, true);
+  assert.equal(view.videoMime, "video/mp4");
+  assert.equal(view.content, null);
+  assert.equal(view.headContent, null);
+  assert.equal((await readFileView(dir, name, env)).headContent, pointer);
+});
+
 test("readFileView: git 레포가 아니어도 현재 내용은 읽는다", async () => {
   const dir = mkdtempSync(join(tmpdir(), "wb-files-nogit-"));
   try {

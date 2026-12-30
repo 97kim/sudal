@@ -329,6 +329,8 @@ export const IPC = {
   snippetsChanged: "snippets:changed",
   gitDraftMessage: "git:draft-message",
   fileRead: "file:read",
+  videoPreview: "file:video-preview",
+  releaseVideoPreview: "file:release-video-preview",
   htmlPreview: "file:html-preview",
   releaseHtmlPreview: "file:release-html-preview",
   fileWrite: "file:write",
@@ -679,6 +681,13 @@ export interface LspApi {
   onExit(listener: (id: string) => void): () => void;
 }
 
+export interface VideoPreviewDto {
+  url: string;
+  /** 같은 경로에서 영상이 교체되거나 수정되면 바뀐다. */
+  version: string;
+  size: number;
+}
+
 export interface FileViewDto {
   /** 절대 경로. */
   path: string;
@@ -698,6 +707,8 @@ export interface FileViewDto {
   mtimeMs: number | null;
   /** 이미지 파일이면(확장자 기준, 상한 이내) 미리보기용 data URL. 그 밖엔 없음. */
   image?: { mime: string; dataUrl: string };
+  /** 영상은 활성 에디터에서만 임시 재생 URL을 받는다. */
+  videoMime?: string;
 }
 
 /** 설정 화면의 PATH 진단. 로그인 셸 PATH 와 앱 프로세스 PATH 의 차이를 보여준다. */
@@ -1086,6 +1097,8 @@ export interface SudalApi {
     /** 큰 HTML의 경우 null을 보내 main에서 저장된 파일을 직접 제공한다. */
     previewHtml(cwd: string, path: string, text: string | null): Promise<string>;
     releaseHtmlPreview(url: string): void;
+    previewVideo(cwd: string, path: string): Promise<VideoPreviewDto | "missing" | null>;
+    releaseVideoPreview(url: string): void;
     /**
      * 파일을 저장한다. expectedMtimeMs 가 있고 디스크의 mtime 이 다르면(밖에서 바뀜) force 없이는 conflict 로 거부한다.
      */

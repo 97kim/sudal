@@ -340,6 +340,7 @@ export const panel = {
     noFile: "파일이 없습니다.",
     binary: "바이너리 파일이라 표시하지 않습니다.",
     imageTooLarge: "12MB 를 넘는 이미지라 표시하지 않습니다.",
+    videoLoadFailed: "동영상을 재생할 수 없습니다. 파일이 손상되었거나 지원하지 않는 코덱일 수 있습니다.",
     imageLoadFailed: "이미지를 표시할 수 없습니다.",
     tooLarge: "1MB 를 넘는 파일이라 표시하지 않습니다.",
     deletedFile: "삭제된 파일입니다. 마지막 커밋의 내용을 보여주며, 저장하면 파일이 다시 만들어집니다.",

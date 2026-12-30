@@ -340,6 +340,7 @@ export const panel: DeepPartial<typeof ko> = {
     noFile: "File not found.",
     binary: "Binary files aren't shown.",
     imageTooLarge: "Images over 12 MB aren't shown.",
+    videoLoadFailed: "Could not play the video. The file may be damaged or use an unsupported codec.",
     imageLoadFailed: "Unable to display this image.",
     tooLarge: "Files over 1 MB aren't shown.",
     deletedFile: "This file was deleted. Showing its contents from the last commit; saving recreates the file.",

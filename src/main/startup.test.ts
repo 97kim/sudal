@@ -5,6 +5,7 @@ import { EventEmitter } from "node:events";
 import { createContext, runInContext } from "node:vm";
 import ts from "typescript";
 import type { Provider } from "@shared/ipc";
+import { VIDEO_PREVIEW_SCHEME } from "./video-preview";
 import { CHAT_ATTACHMENT_SCHEME } from "@shared/chat-image-source";
 
 // Electron 전체를 실행하지 않고 실제 시작 코드와 IPC 진입점을 가져와 순서를 검증한다.
@@ -42,6 +43,7 @@ function harness() {
   const app = new EventEmitter();
   let start!: () => Promise<void>;
   let ipcReady = false;
+  const protocols: string[] = [];
   const powerMonitor = new EventEmitter();
   const suspendStates: boolean[] = [];
   let diagnosticStarts = 0;
@@ -77,8 +79,8 @@ function harness() {
     dictation: { cleanupInterruptedDownloads() {} },
     buildMenu() {}, watchBrowserNetwork() {}, configureChatPermissions() {}, lockBrowserPermissions() {}, watchBrowserDownloads() {}, watchBrowserConsole() {},
     appSettings: () => ({ keepBrowserLogin: true }),
-    session: { defaultSession: { protocol: { handle(scheme: string) { assert.equal(scheme, CHAT_ATTACHMENT_SCHEME); } } }, fromPartition() {} },
-    CHAT_ATTACHMENT_SCHEME,
+    session: { defaultSession: { protocol: { handle(scheme: string) { protocols.push(scheme); } } }, fromPartition() {} },
+    CHAT_ATTACHMENT_SCHEME, VIDEO_PREVIEW_SCHEME,
     BROWSER_PARTITION: "test",
     restoreSessionCookies: () => cookies.promise, encryptPlaintextCookies: async () => 0, join: (...p: string[]) => p.join("/"),
     startBackgroundJobWatcher() {}, startSchedules() {}, startControlServer() {}, syncMobile: async () => {}, registerNotificationActivation() {},
@@ -100,7 +102,7 @@ function harness() {
   ].join("\n");
   runInContext(ts.transpileModule(code, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, ctx);
   return {
-    app, scan, cookies, windows, createdTabs, workspaces, powerMonitor, suspendStates,
+    app, scan, cookies, windows, createdTabs, workspaces, powerMonitor, suspendStates, protocols,
     diagnosticStarts: () => diagnosticStarts,
     start: () => start(),
     tabCreate: () => ctx.tabCreate(null, "workspace") as Promise<string>,
@@ -113,6 +115,7 @@ function harness() {
 test("startup diagnostics ignore machine suspend and resume without delaying startup", async () => {
   const h = harness();
   const starting = h.start();
+  assert.deepEqual(h.protocols.sort(), [CHAT_ATTACHMENT_SCHEME, VIDEO_PREVIEW_SCHEME].sort());
   assert.equal(h.diagnosticStarts(), 1);
   h.powerMonitor.emit("suspend");
   h.powerMonitor.emit("resume");

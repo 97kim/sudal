@@ -156,6 +156,8 @@ node check-header2.cjs      # 원하는 스크립트
 CLI 를 붙일 때는 그 값을 준다(`SUDAL_USERDATA=$PWD/userdata`). 스크립트는 `playwright-core` 로 `connectOverCDP` 만 하므로
 브라우저를 내려받지 않는다. `userdata/`·`repo/`·스크린샷·로그는 만들어지는 것이라 추적하지 않는다.
 
+에디터 미리보기는 `yarn build` 후 `node e2e/check-html-preview.cjs`로 검사한다. 임시 프로필에서 HTML·마크다운·이미지 외에 캔버스로 만든 MP4의 재생, 구간 이동, 파일 탭 전환 후 위치 복원과 손상된 영상 처리도 확인한다.
+
 음성 입력은 `yarn build` 후 루트에서 `node e2e/check-dictation.cjs`로 검사한다. 임시 프로필과 Web Audio 가상 마이크를 사용해 실제 마이크나 모델 다운로드 없이 테스트한다.
 모델 선택과 저장, 다운로드 중 탭 전환, 초기화 실패 후 재시도, 녹음 전 마이크 사용 여부를 확인한다. 한글 조합 중 녹음 시작, 검색창 포커스 유지, 승인 요청과 녹음 단축키의 우선순위도 검사한다.
 `src/main/dictation.test.ts`에서는 워커 종료와 시간 초과를 재현해 녹음 복구, 모델별 GPU·CPU 전환, 재시도 중 취소를 검사한다.

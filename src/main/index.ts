@@ -73,6 +73,7 @@ import { handoffBriefPrompt, handoffNotePermission, NOTE_FILE } from "@shared/ha
 import { lastReplyText } from "@shared/session-state";
 import { parseCron } from "@shared/cron";
 import { PreviewServer } from "./preview-server";
+import { VIDEO_PREVIEW_SCHEME, VideoPreviews } from "./video-preview";
 import { HTML_PREVIEW_SCHEME, HtmlPreviews, protectHtmlPreview, readHtmlPreview } from "./html-preview";
 import { browserNetFailures, clearBrowserNetFailures, lockBrowserPermissions, watchBrowserNetwork } from "./browser-net";
 import { browserConsoleLines, watchBrowserConsole } from "./browser-console";
@@ -931,6 +932,7 @@ const pausedBrowserAgents = new Set<string>();
 /** 에디터의 HTML 을 인앱 브라우저로 보여 주는 로컬 정적 서버(처음 쓸 때 뜬다). */
 const previewServer = new PreviewServer();
 const htmlPreviews = new HtmlPreviews();
+const videoPreviews = new VideoPreviews();
 let htmlPreviewSession: Electron.Session | undefined;
 /** 검증 실행기 — 결과는 verify 이벤트로 탭 기록에 남는다(sessions 가 준비된 뒤 note 로 이어진다). */
 const verifyRunner = new VerifyRunner((tabId, event) => sessions?.note(tabId, event));
@@ -3304,6 +3306,13 @@ function registerIpc() {
     if (!isKnownCwd(cwd)) throw new Error(unknownCwd());
     return readFileView(cwd, path, await cliDiscovery().buildEnv(), mode);
   });
+  ipcMain.handle(IPC.videoPreview, (event, cwd: string, path: string) => {
+    if (!isMainFrame(event) || typeof cwd !== "string" || typeof path !== "string" || !isKnownCwd(cwd)) return null;
+    return videoPreviews.create(resolve(cwd, path));
+  });
+  ipcMain.on(IPC.releaseVideoPreview, (event, url: unknown) => {
+    if (isMainFrame(event) && typeof url === "string") videoPreviews.release(url);
+  });
   ipcMain.handle(IPC.htmlPreview, async (event, cwd: string, path: string, text: string | null) => {
     if (!isMainFrame(event) || typeof cwd !== "string" || typeof path !== "string" || (text !== null && typeof text !== "string"))
       throw new Error(mt("main.error.badArgs"));
@@ -3883,6 +3892,7 @@ function createWindow(): BrowserWindow {
   win.webContents.on("did-navigate", () => {
     dictation.cancel();
     htmlPreviews.clear();
+    videoPreviews.clear();
     codexPredictions.cancelActive();
     controlOpenReady = false;
   });
@@ -3900,12 +3910,14 @@ function createWindow(): BrowserWindow {
   win.webContents.on("render-process-gone", () => {
     dictation.cancel();
     htmlPreviews.clear();
+    videoPreviews.clear();
     unresponsive = undefined;
     codexPredictions.cancelActive();
   });
   win.on("closed", () => {
     dictation.cancel();
     htmlPreviews.clear();
+    videoPreviews.clear();
     codexPredictions.cancelActive();
   });
   // Windows 는 ⌘ 자리에 Ctrl 을 써서 앱 단축키(Ctrl+R·L 등)가 셸 편집키와 겹친다. 메뉴 가속기는 터미널보다 먼저 키를 가져가므로,
@@ -3959,6 +3971,7 @@ function createWindow(): BrowserWindow {
 
 hardenWebviews();
 protocol.registerSchemesAsPrivileged([
+  { scheme: VIDEO_PREVIEW_SCHEME, privileges: { standard: true, secure: true, stream: true } },
   { scheme: CHAT_ATTACHMENT_SCHEME, privileges: { standard: true, secure: true, stream: true } },
   { scheme: HTML_PREVIEW_SCHEME, privileges: { standard: true, corsEnabled: true, stream: true } },
 ]);
@@ -3992,6 +4005,7 @@ function configureWindowsAppIdentity() {
 }
 
 app.whenReady().then(async () => {
+  session.defaultSession.protocol.handle(VIDEO_PREVIEW_SCHEME, request => videoPreviews.respond(request));
   session.defaultSession.protocol.handle(CHAT_ATTACHMENT_SCHEME, request => chatAttachmentResponse(attachmentsDir(), request));
   diagnostics = startPerformanceDiagnostics(logger.dir, () => app.getAppMetrics());
   powerMonitor.on("suspend", () => diagnostics?.setSuspended(true));

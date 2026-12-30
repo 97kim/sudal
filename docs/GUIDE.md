@@ -227,6 +227,10 @@ In the **image viewer**, zoom with the − and + buttons, the mouse wheel, or a 
 Click the percentage to return to actual size (100%) or **Fit to screen** to see the entire image as the panel resizes. Double-click the image to switch between the two views.
 With the image area focused, press `+` or `=` to zoom in, `-` to zoom out, or `0` to return to actual size.
 
+**Videos** (`.mp4`, `.m4v`, `.mov`, `.webm`, `.mkv`, `.ogv`) open in the editor with controls for playback, seeking, volume and full screen.
+Switching file tabs pauses playback. When you return, you can resume where you left off. Sudal reads the requested sections of the file, so the 1 MB text limit does not apply.
+Playback depends on the codecs used in the file.
+
 **HTML files** (`.html`, `.htm`, `.xhtml`) up to 16 MB open in Preview in the file tab. Files over 4 MB open in **Preview only** mode. For files over 16 MB, choose **View in in-app browser**.
 For files up to 4 MB, choose **Edit** to change the code, then **Preview** to see unsaved changes. Links to specific lines open the editor with those lines selected.
 Sudal restores large drafts after a reload or restart. If a draft exceeds the recovery limit of 8,388,608 characters, Sudal warns you to save before reloading or quitting.
