@@ -27,20 +27,36 @@ function pullNumber(run) {
 
 function retryTarget(run, repository) {
   if (trustedRelease(run, repository)) return BUILD;
-  if (run?.event !== 'pull_request' || run.head_repository?.full_name !== repository ||
-      typeof run.head_branch !== 'string' || !run.head_branch || !pullNumber(run)) return null;
-  return [BUILD, TEST].find(w => run.name === w.name && run.path === w.path);
+  if (run?.head_repository?.full_name !== repository || typeof run.head_branch !== 'string' || !run.head_branch) return null;
+  const target = [BUILD, TEST].find(w => run.name === w.name && run.path === w.path);
+  if (run.event === 'push' && run.head_branch === 'main' && target === TEST) return TEST;
+  return run.event === 'pull_request' && pullNumber(run) ? target : null;
 }
 
-// 같은 PR의 test와 release는 별개다. 다른 PR이나 정식 릴리즈가 진행 중이어도 서로 막지 않는다.
+// 동일 워크플로에서 실행 그룹이 같은 작업끼리만 비교한다.
+async function isLatestRun(run, root, request, filter, sameGroup) {
+  const query = new URLSearchParams({ ...filter, per_page: 100 });
+  const path = root + '/actions/workflows/' + run.workflow_id + '/runs?' + query;
+  const { workflow_runs: recent } = await request(path);
+  return Array.isArray(recent) && recent.some(r => r.id === run.id) &&
+    !recent.some(r => r.id !== run.id && sameGroup(r) && (r.run_number > run.run_number || r.status !== 'completed'));
+}
+
+async function isCurrentMainTest(run, root, repository, request) {
+  // test.yml은 main 푸시와 main의 수동 검사가 같은 실행 그룹을 쓴다.
+  const latest = await isLatestRun(run, root, request, { branch: 'main' }, r =>
+    r.head_repository?.full_name === repository && r.head_branch === 'main' &&
+    (r.event === 'push' || r.event === 'workflow_dispatch'));
+  if (!latest) return false;
+  // 새 커밋의 검사가 아직 실행 목록에 나타나지 않았을 수도 있다.
+  const branch = await request(root + '/branches/main');
+  return branch.name === 'main' && branch.commit?.sha === run.head_sha;
+}
+
 async function isCurrentPullRun(run, root, repository, request) {
   const number = pullNumber(run);
-  const path = root + '/actions/workflows/' + run.workflow_id + '/runs?event=pull_request&branch=' +
-    encodeURIComponent(run.head_branch) + '&per_page=100';
-  const { workflow_runs: recent } = await request(path);
-  if (!Array.isArray(recent) || !recent.some(r => r.id === run.id) ||
-      recent.some(r => r.id !== run.id && pullNumber(r) === number &&
-        (r.run_number > run.run_number || r.status !== 'completed'))) return false;
+  const filter = { event: 'pull_request', branch: run.head_branch };
+  if (!await isLatestRun(run, root, request, filter, r => pullNumber(r) === number)) return false;
 
   // 대기 중 닫히거나 새 커밋이 올라온 PR의 예전 검사를 다시 시작하지 않는다.
   const pr = await request(root + '/pulls/' + number);
@@ -103,6 +119,7 @@ export async function retryMacRelease({ event, repository }, deps) {
   const { request, sleep, now = Date.now, report = console.log } = deps;
   const initial = event?.workflow_run;
   const target = retryTarget(initial, repository);
+  const mainTest = target === TEST && initial.event === 'push';
   let retries = 0;
   const finish = (reason) => {
     report(reason);
@@ -121,8 +138,10 @@ export async function retryMacRelease({ event, repository }, deps) {
   if (!sameAttempt(run, initial)) return finish('이미 실행 상태가 바뀌어 재시도하지 않습니다.');
 
   while (true) {
-    if (run.status === 'completed' && run.conclusion === 'success')
+    if (run.status === 'completed' && run.conclusion === 'success') {
+      if (mainTest) return finish('main 테스트 성공.');
       return finish(run.event === 'pull_request' ? 'PR ' + run.name + ' 검증 성공.' : '릴리스 성공.');
+    }
     if (!endedUnsuccessfully(run)) return finish('실패/취소로 끝난 실행이 아닙니다.');
 
     const { total_count, jobs } = await request(runPath + '/attempts/' + run.run_attempt + '/jobs?per_page=100');
@@ -142,9 +161,9 @@ export async function retryMacRelease({ event, repository }, deps) {
       return finish('macOS 러너 미할당 상태가 아닙니다. 코드/테스트 오류 또는 일반 취소는 재시도하지 않습니다.');
     }
     const mac = macs[0];
-    // PR에서는 워크플로 파일도 바꿀 수 있으므로 표시 이름과 실제 요청한 플랫폼을 함께 확인한다.
-    if (run.event === 'pull_request' && !(mac.labels?.length === 1 && /^macos-(latest|\d+)$/.test(mac.labels[0]))) {
-      return finish('macOS 호스팅 러너를 요청한 PR 작업인지 확인할 수 없습니다.');
+    // PR 검증과 main 테스트는 표시 이름과 실제 요청한 플랫폼을 함께 확인한다.
+    if ((mainTest || run.event === 'pull_request') && !(mac.labels?.length === 1 && /^macos-(latest|\d+)$/.test(mac.labels[0]))) {
+      return finish('macOS 호스팅 러너를 요청한 작업인지 확인할 수 없습니다.');
     }
     const check = checkRunId(mac, repository);
     if (!check || !Number.isSafeInteger(mac.id)) return finish('잡 ID 또는 검사 ID를 확인할 수 없습니다.');
@@ -159,16 +178,17 @@ export async function retryMacRelease({ event, repository }, deps) {
       ', 자동 재시도 ' + (retries + 1) + '/' + MAX_RETRIES);
     await sleep((retries + 1) * 60_000);
 
-    if (run.event === 'pull_request') {
+    if (mainTest) {
+      if (!await isCurrentMainTest(run, root, repository, request)) {
+        return finish('main의 최신 커밋과 검사인지 확인할 수 없어 재시도하지 않습니다.');
+      }
+    } else if (run.event === 'pull_request') {
       if (!await isCurrentPullRun(run, root, repository, request)) {
         return finish('열린 PR의 최신 실행이 아니므로 재시도하지 않습니다.');
       }
     } else {
       // 정식 릴리즈는 publish 동시 실행 그룹을 공유한다.
-      const recent = await request(root + '/actions/workflows/' + initial.workflow_id + '/runs?per_page=100');
-      if (!Array.isArray(recent.workflow_runs) || !recent.workflow_runs.some(r => r.id === run.id) ||
-          recent.workflow_runs.some(r => r.id !== run.id && trustedRelease(r, repository) &&
-            (r.run_number > run.run_number || r.status !== 'completed'))) {
+      if (!await isLatestRun(run, root, request, {}, r => trustedRelease(r, repository))) {
         return finish('다른 활성 릴리스 또는 더 새 릴리스가 있어 이전 릴리스를 자동 재시도하지 않습니다.');
       }
     }
