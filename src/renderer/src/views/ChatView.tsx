@@ -356,6 +356,10 @@ export function ChatView({
   const agentViaCodex = agentBlock && agentBlock.kind === "tool" && agentBlock.subagent?.via === "codex";
   // 하이브리드: 터미널(CLI TUI)이 세션을 제어 중이면 채팅은 미러만 하고 입력은 잠근다.
   const terminalControlled = config?.controller === "terminal";
+  const steerable = running && !!config?.canSteer && !terminalControlled;
+  const pending = config?.pendingPrompts ?? [];
+  const queued = pending.filter(p => !p.sending);
+  const sending = pending.filter(p => p.sending);
   // 터미널 모드에서 CLI 가 권한 승인을 기다리는 중 (Claude 훅으로 감지). 배너를 경고색으로 바꾼다.
   const attention = terminalControlled
     ? (config?.terminalAttention ?? null)
@@ -590,7 +594,7 @@ export function ChatView({
         else setModelPicker(true);
         return;
       }
-      const r = await window.sudal.chat.send(tabId, { text, images });
+      const r = await window.sudal.chat.send(tabId, { text, images, steerIfBusy: provider === "codex" });
       if (!r.ok) throw new Error(r.error);
       setConfig(await window.sudal.chat.snapshot(tabId));
     },
@@ -1102,12 +1106,23 @@ export function ChatView({
               </div>
             )}
 
-            {(config?.pendingPrompts.length ?? 0) > 0 && (
+            {sending.length > 0 && (
+              <div className="mx-6 mb-2 max-h-24 overflow-auto text-xs text-muted" role="status" data-steering-prompt>
+                {sending.map(p => (
+                  <div key={p.id} className="flex items-center gap-2">
+                    <span className="shrink-0">{t("chat.pending.steering")}</span>
+                    <span className="truncate">{p.text || t("chat.pending.imageOnly")}</span>
+                    {p.hasImages && <span className="shrink-0 text-muted">📎</span>}
+                  </div>
+                ))}
+              </div>
+            )}
+            {config && queued.length > 0 && (
               <PendingQueue
                 tabId={tabId}
-                items={config!.pendingPrompts}
-                idle={(config!.status === "idle" || config!.status === "error") && !config!.limitWait}
-                steerable={provider === "codex" && (config!.status === "running" || config!.status === "waiting_permission") && !terminalControlled}
+                items={queued}
+                idle={(config.status === "idle" || config.status === "error") && !config.limitWait}
+                steerable={running && !!config.canSteerQueued && !terminalControlled}
                 onChanged={setConfig}
               />
             )}
@@ -1226,6 +1241,7 @@ export function ChatView({
                 terminalControlled ? t("chat.terminalBanner.controlled") : undefined
               }
               running={running}
+              steerable={steerable}
               runningHint={agentBusy ? t(agentViaCodex ? "chat.composerHint.codex" : "chat.composerHint.subagent", { name: agentBusy }) : undefined}
               providerLabel={PROVIDER_LABEL[provider]}
               imagesDisabledReason={provider === "agy" ? t("session.error.agyImagesUnsupported") : undefined}
@@ -1529,10 +1545,12 @@ function PendingQueue({
     <div className="mx-6 mb-2 rounded-md border border-line bg-panel px-3 py-2 text-[12px]" data-pending-queue>
       <div className="label mb-1 flex items-center gap-1.5 text-muted">
         <Icon name="clock" size={11} />
-        {idle ? t("chat.pending.idle", { count: items.length }) : t("chat.pending.next", { count: items.length })}
+        {items.some(p => p.hold)
+          ? t("chat.pending.held", { count: items.length })
+          : idle ? t("chat.pending.idle", { count: items.length }) : t("chat.pending.next", { count: items.length })}
         {idle && (
           <button
-            onClick={() => void window.sudal.chat.queueSendNext(tabId).then(onChanged)}
+            onClick={() => void window.sudal.chat.queueSendNext(tabId, items[0].id).then(onChanged)}
             className="ml-auto rounded border border-line px-1.5 py-0.5 text-[11px] text-fg hover:bg-panel-2"
             title={t("chat.pending.sendNextHint")}
             data-pending-send-next
@@ -1541,36 +1559,43 @@ function PendingQueue({
           </button>
         )}
       </div>
-      <ul className="flex flex-col gap-1">
+      <ul className="flex max-h-48 flex-col gap-1 overflow-y-auto">
         {items.map((p, i) => (
           <li key={p.id} className="flex items-start gap-2" data-pending-item>
             <span className="mono mt-0.5 w-4 shrink-0 text-muted-2">{i + 1}</span>
-            {editing?.id === p.id ? (
-              <textarea
-                autoFocus
-                value={editing.text}
-                onChange={(e) => setEditing({ id: p.id, text: e.target.value })}
-                onKeyDown={(e) => {
-                  e.stopPropagation();
-                  if (e.key === "Enter" && !e.shiftKey) {
-                    e.preventDefault();
-                    void save();
-                  } else if (e.key === "Escape") setEditing(null);
-                }}
-                rows={2}
-                className="min-w-0 flex-1 resize-none rounded border border-accent/50 bg-inset px-2 py-1 text-fg outline-none"
-                style={{ userSelect: "text" }}
-              />
-            ) : (
-              <button
-                onClick={() => steering !== p.id && setEditing({ id: p.id, text: p.text })}
-                className="min-w-0 flex-1 truncate rounded px-1 text-left text-fg hover:bg-panel-2"
-                title={`${p.text}\n\n${t("chat.pending.editHint")}`}
-              >
-                {p.text || t("chat.pending.imageOnly")}
-                {p.hasImages && <span className="ml-1 text-muted">📎</span>}
-              </button>
-            )}
+            <div className="min-w-0 flex-1">
+              {editing?.id === p.id ? (
+                <textarea
+                  autoFocus
+                  value={editing.text}
+                  onChange={(e) => setEditing({ id: p.id, text: e.target.value })}
+                  onKeyDown={(e) => {
+                    e.stopPropagation();
+                    if (e.key === "Enter" && !e.shiftKey) {
+                      e.preventDefault();
+                      void save();
+                    } else if (e.key === "Escape") setEditing(null);
+                  }}
+                  rows={2}
+                  className="w-full resize-none rounded border border-accent/50 bg-inset px-2 py-1 text-fg outline-none"
+                  style={{ userSelect: "text" }}
+                />
+              ) : (
+                <button
+                  onClick={() => steering !== p.id && setEditing({ id: p.id, text: p.text })}
+                  className="w-full truncate rounded px-1 text-left text-fg hover:bg-panel-2"
+                  title={`${p.text}\n\n${t("chat.pending.editHint")}`}
+                >
+                  {p.text || t("chat.pending.imageOnly")}
+                  {p.hasImages && <span className="ml-1 text-muted">📎</span>}
+                </button>
+              )}
+              {p.hold && (
+                <p className="px-1 text-[11px] text-warn" data-pending-hold={p.hold}>
+                  {t(p.hold === "unconfirmed" ? "chat.pending.unconfirmed" : "chat.pending.contextChanged")}
+                </p>
+              )}
+            </div>
             {steerable && editing?.id !== p.id && (
               <button
                 onClick={() => void steer(p.id)}

@@ -228,7 +228,7 @@ Permissions start at "Ask before changes". Claude Code and Codex show you what t
 
 - **Split view**: View two tabs side by side, and switch between them with ⌘⌥←/→.
 - **Isolated sessions**: Work in a separate git worktree, so files don't get mixed up even when you run several sessions in the same repository. Branch a finished conversation into a new tab at any point to try a different direction.
-- **Prompt queue**: Write your next request while a task is running, and it's sent when the task finishes. With Codex, you can also slip one into the task in progress.
+- **Follow-ups** go straight to the current Codex task when you press Enter. For tasks that can't accept live input, Sudal queues your message until the task finishes.
 - **Schedules**: Open a new session and send a request at a time you set: hourly, daily, weekdays, weekly, or a cron expression. It runs while the app is open.
 - **Slash commands and snippets**: Type `/` to see Claude's commands and skills, and save requests you use often as snippets.
 - **Notifications**: Sessions waiting for permission or finished show up in the sidebar, the Dock badge (the taskbar on Windows), and system notifications, and ⌘⇧↓ jumps straight to them.

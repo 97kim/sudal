@@ -922,6 +922,182 @@ test("분기: 지금 세션의 정상 턴에서만, 그 턴까지의 기록(작�
   assert.equal(manager.forkSource("t2", "p2").ok, false);
 });
 
+function liveInputFixture() {
+  const calls: { text: string; paths: string[]; accept(): void; reject(error: Error): void }[] = [];
+  const manager = new SessionManager({
+    emit() {},
+    claudeRuntime: async () => { throw Error("unused"); },
+    codexRuntime: async () => { throw Error("unused"); },
+    resolveConfig: () => ({ provider: "codex", cwd: tmpdir(), policy: "ask" }),
+    steerCodex: (_key, text, images) => new Promise<void>((accept, reject) => {
+      calls.push({ text, paths: images.map(i => i.filePath), accept, reject });
+    }),
+  });
+  const session = manager.ensure("tab");
+  session.status = "running";
+  session.codexInput = { mode: "ready", pending: new Set() };
+  const send = (text: string, steerIfBusy = true, attach = false) => manager.send("tab", text,
+    attach ? [{ name: "a.png", mime: "image/png", filePath: "/attachments/a.png", base64: "AQID" }] : [],
+    { type: "user_message", id: text, ts: 1, text }, steerIfBusy ? { steerIfBusy } : {});
+  return { manager, session, send, calls };
+}
+
+test("입력창의 연속 지시는 같은 작업에 순서대로 반영하고 자동으로 보낸 메시지는 대기열에 둔다", async () => {
+  const { manager, session, send, calls } = liveInputFixture();
+  await send("예약", false);
+  await send("먼저", true, true);
+  session.status = "waiting_permission";
+  await send("다음");
+  assert.deepEqual(calls.map(c => c.text), ["먼저"]);
+  assert.deepEqual(calls[0].paths, ["/attachments/a.png"]);
+  const pending = manager.snapshot("tab").pendingPrompts;
+  assert.deepEqual(pending.map(p => !!p.sending), [false, true, true]);
+  manager.queueRemove("tab", pending[2].id);
+  manager.queueUpdate("tab", pending[1].id, "수정");
+  calls[0].accept();
+  await wait(0);
+  assert.deepEqual(calls.map(c => c.text), ["먼저", "다음"]);
+  calls[1].accept();
+  await wait(0);
+  assert.equal(manager.snapshot("tab").status, "waiting_permission");
+  assert.deepEqual(manager.snapshot("tab").pendingPrompts.map(p => p.text), ["예약"]);
+  assert.deepEqual(manager.events("tab").flatMap(e => e.type === "user_message" ? [e.text] : []), ["먼저", "다음"]);
+});
+
+test("바로 전달하지 못하면 뒤따른 입력까지 순서대로 편집 가능한 상태로 남긴다", async () => {
+  const { manager, send, calls } = liveInputFixture();
+  await send("첫째");
+  await send("둘째");
+  calls[0].reject(new Error("turn not steerable"));
+  await wait(0);
+  await send("셋째");
+  assert.equal(calls.length, 1);
+  const queue = manager.snapshot("tab").pendingPrompts;
+  assert.deepEqual(queue.map(p => p.text), ["첫째", "둘째", "셋째"]);
+  assert.ok(queue.every(p => !p.sending));
+  assert.equal(manager.events("tab").some(e => e.type === "user_message"), false);
+  manager.queueUpdate("tab", queue[0].id, "고침");
+  assert.deepEqual(manager.queueRemove("tab", queue[1].id).pendingPrompts.map(p => p.text), ["고침", "셋째"]);
+});
+
+test("중단한 뒤 전송 실패 응답이 도착해도 지운 후속 지시를 다시 보내지 않는다", async () => {
+  const { manager, send, calls } = liveInputFixture();
+  await send("보내는 중");
+  await send("이어 보낼 메시지");
+  manager.abort("tab");
+  calls[0].reject(new Error("interrupted"));
+  await wait(0);
+  assert.deepEqual(calls.map(c => c.text), ["보내는 중"]);
+  assert.deepEqual(manager.snapshot("tab").pendingPrompts, []);
+  assert.equal(manager.events("tab").some(e => e.type === "user_message"), false);
+});
+
+test("이전 작업을 중단한 뒤 도착한 성공 응답은 새 작업과 기록에 영향을 주지 않는다", async () => {
+  const { manager, session, send, calls } = liveInputFixture();
+  await send("이전 지시");
+  manager.abort("tab");
+  session.status = "running";
+  session.codexInput = { mode: "ready", pending: new Set() };
+  await send("새 지시");
+  calls[0].accept();
+  await wait(0);
+  assert.equal(manager.snapshot("tab").pendingPrompts[0].sending, true);
+  calls[1].accept();
+  await wait(0);
+  assert.deepEqual(manager.events("tab").flatMap(e => e.type === "user_message" ? [e.text] : []), ["새 지시"]);
+});
+
+test("실행 대기 중 쓴 사용자 메시지는 새 턴에서 입력한 지시보다 먼저 보낸다", async () => {
+  const { manager, session, send, calls } = liveInputFixture();
+  session.status = "queued";
+  await send("앞선 입력");
+  session.status = "running";
+  session.codexInput = { mode: "starting", pending: new Set() };
+  assert.equal(manager.snapshot("tab").canSteerQueued, false);
+  session.codexInput.mode = "ready";
+  assert.equal(manager.snapshot("tab").canSteerQueued, true);
+  assert.equal(manager.snapshot("tab").canSteer, false);
+  await send("나중 입력");
+  assert.equal(calls.length, 0);
+  assert.deepEqual(manager.snapshot("tab").pendingPrompts.map(p => p.text), ["앞선 입력", "나중 입력"]);
+});
+
+test("오류 직후 확인 대기 중 누른 지금 보내기는 이전 전송이 끝나면 한 번만 실행한다", async () => {
+  const { manager, session, send, calls } = liveInputFixture();
+  await send("처리 중");
+  session.status = "error";
+  session.codexInput = undefined;
+  await send("다음");
+  assert.equal(session.status, "error");
+  manager.queueSendNext("tab");
+  calls[0].accept();
+  await wait(0);
+  assert.deepEqual(manager.events("tab").flatMap(e => e.type === "user_message" ? [e.text] : []), ["처리 중", "다음"]);
+  assert.deepEqual(manager.snapshot("tab").pendingPrompts, []);
+});
+
+test("확인 대기 중 보류 항목을 삭제하고 다른 항목을 선택하면 마지막으로 선택한 항목을 보낸다", async () => {
+  const { manager, session, send, calls } = liveInputFixture();
+  await send("삭제할 항목", false);
+  await send("다시 선택할 항목", false);
+  const [first, second] = session.promptQueue;
+  first.hold = second.hold = "contextChanged";
+  await send("처리 중");
+  session.status = "error";
+  session.codexInput = undefined;
+  manager.queueSendNext("tab", first.id);
+  manager.queueRemove("tab", first.id);
+  manager.queueSendNext("tab", second.id);
+  calls[0].accept();
+  await wait(0);
+  assert.deepEqual(manager.events("tab").flatMap(e => e.type === "user_message" ? [e.text] : []), ["처리 중", "다시 선택할 항목"]);
+  assert.deepEqual(manager.snapshot("tab").pendingPrompts, []);
+});
+
+test("오류 뒤 보낼 항목을 삭제하면 다음 항목에 전송 승인을 넘기지 않는다", async () => {
+  const { manager, session, send, calls } = liveInputFixture();
+  await send("처리 중");
+  session.status = "error";
+  session.codexInput = undefined;
+  await send("삭제할 항목");
+  await send("보내지 않은 항목");
+  const selected = session.promptQueue[1];
+  manager.queueSendNext("tab", selected.id);
+  manager.queueRemove("tab", selected.id);
+  calls[0].accept();
+  await wait(0);
+  assert.deepEqual(manager.snapshot("tab").pendingPrompts.map(p => p.text), ["보내지 않은 항목"]);
+});
+
+test("실행 중 Codex에서 다른 AI로 전환하면 예약 지시와 입력창 지시를 모두 보류한다", async () => {
+  const { manager, send, calls } = liveInputFixture();
+  await send("예약", false);
+  await send("입력창");
+  manager.switchProvider("tab", { provider: "agy", preserveContext: false });
+  calls[0].accept();
+  await wait(0);
+  assert.deepEqual(manager.snapshot("tab").pendingPrompts.map(p => [p.text, p.hold]), [
+    ["예약", "contextChanged"], ["입력창", "contextChanged"],
+  ]);
+});
+
+test("아직 실행되지 않은 탭과 직접 전송을 지원하지 않는 작업은 대기열을 유지한다", async () => {
+  const { manager, session, send, calls } = liveInputFixture();
+  session.status = "queued";
+  await send("실행 대기");
+  session.status = "running";
+  session.codexInput = { mode: "queueOnly", pending: new Set() };
+  await send("리뷰");
+  session.codexInput = undefined;
+  session.provider = "claude";
+  await send("Claude");
+  session.provider = "agy";
+  await send("Antigravity");
+  assert.equal(calls.length, 0);
+  assert.equal(manager.snapshot("tab").canSteer, false);
+  assert.deepEqual(manager.snapshot("tab").pendingPrompts.map(p => p.text), ["실행 대기", "리뷰", "Claude", "Antigravity"]);
+});
+
 test("지금 반영: 응답을 기다리는 동안 그 항목은 고치거나 지울 수 없고, 보낸 문장이 기록된다", async () => {
   const root = mkdtempSync(join(tmpdir(), "wb-steer-"));
   let release!: () => void;
@@ -938,6 +1114,7 @@ test("지금 반영: 응답을 기다리는 동안 그 항목은 고치거나 �
   });
   const s = manager.ensure("t1");
   s.status = "running";
+  s.codexInput = { mode: "ready", pending: new Set() };
   s.promptQueue.push({ id: "q1", text: "A", images: [], userEvent: { type: "user_message", ts: 1, id: "u1", text: "A" } });
   const pending = manager.queueSteer("t1", "q1");
   await wait(10);
@@ -977,6 +1154,7 @@ test("a late steer cannot restore cleared or released history, and a cancelled a
     });
     const s = manager.ensure("tab");
     s.status = "running";
+    s.codexInput = { mode: "ready", pending: new Set() };
     const filePath = "/attachments/tab/1-0.png";
     s.promptQueue.push({
       id: "q",

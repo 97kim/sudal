@@ -15,7 +15,7 @@ import { sameCwdOrNull } from "@shared/any-path";
 import { readCodexAgentInput } from "@shared/codex-agents";
 import { buildDedupeIndex, dropReplayedPrefix, indexEvent, type DedupeIndex, type ReplayCutStats } from "@shared/event-dedupe";
 import { buildHandoff, estimateTokens, type Handoff } from "@shared/handoff";
-import type { Provider, ProviderRateLimitDto } from "@shared/ipc";
+import type { PendingPromptDto, Provider, ProviderRateLimitDto } from "@shared/ipc";
 import type { SlashCommandDto } from "@shared/slash-commands";
 import type { LiveBackgroundTask, TaskFinishedNote } from "@shared/bg-tasks";
 import { storedImageError, type StoredChatImage } from "./chat-attachments";
@@ -53,6 +53,7 @@ import {
 } from "./transcript-mirror";
 import { CodexApprovalDetector } from "./codex-approval";
 import type { PersistedPrompt } from "./persistence";
+import { AppServerError } from "./codex-app-server";
 
 /** 세션을 누가 제어하는가. "terminal" 이면 CLI(TUI)가 pty 에서 돌고 앱은 기록 파일을 미러만 한다. */
 export type SessionController = "app" | "terminal";
@@ -77,6 +78,8 @@ export interface SessionConfig {
 }
 
 export interface SessionSnapshot {
+  canSteer: boolean;
+  canSteerQueued: boolean;
   codexMode?: CodexMode;
   codexGoal?: CodexGoal | null;
   tabId: string;
@@ -96,7 +99,7 @@ export interface SessionSnapshot {
   terminalAttention: TerminalAttention | null;
   /** controller=terminal 인데 앱이 띄운 CLI 가 아니라 통합 터미널에서 사용자가 직접 띄운 것이면 true(끊기 버튼 없음). */
   terminalExternal: boolean;
-  pendingPrompts: PendingPromptSummary[];
+  pendingPrompts: PendingPromptDto[];
   limitWait: LimitWaitDto | null;
   /** status=queued 일 때 왜 기다리는지: 대기 순번, 진행 중 턴 수(승인 대기 포함)와 상한. */
   queueInfo: QueueInfoDto | null;
@@ -116,10 +119,21 @@ interface QueuedTurn {
 /** 큐에 쌓인 프롬프트. 저장하는 모양과 같다. */
 export type PendingPrompt = PersistedPrompt;
 
-export interface PendingPromptSummary {
+/** 현재 턴에서만 유효하다. 서버가 직접 시작한 목표 턴도 별개의 객체를 쓴다. */
+interface CodexInput {
+  mode: "starting" | "ready" | "queueOnly";
+  pending: Set<string>;
+}
+
+interface DrainOptions {
+  /** 오류 직후나 보류 상태에서는 사용자가 직접 선택한 항목만 보낸다. */
+  confirmedId?: string;
+}
+
+interface Steering {
   id: string;
-  text: string;
-  hasImages: boolean;
+  discardOnFinish: boolean;
+  drain?: DrainOptions;
 }
 
 interface Session {
@@ -165,8 +179,9 @@ interface Session {
   queued: QueuedTurn | null;
   /** 프롬프트 큐 (턴 진행 중 써 둔 다음 지시들). */
   promptQueue: PendingPrompt[];
-  /** "지금 반영" 으로 보내는 중인 대기 항목 id. 응답이 올 때까지 그 항목은 고치거나 지울 수 없다(보낸 것과 기록이 어긋나지 않게). */
-  steering?: { id: string; discardOnFinish: boolean };
+  codexInput?: CodexInput;
+  /** 응답이 올 때까지 그 항목을 수정·삭제하거나 다음 턴으로도 보내지 않는다. */
+  steering?: Steering;
   /** 한도 도달로 실패한 턴의 재시도 예약. */
   limitWait: (LimitWaitDto & { turn: QueuedTurn; timer: ReturnType<typeof setTimeout> | null }) | null;
   /** 재시도 중인 턴의 누적 시도 횟수(재시도 시작 시 limitWait 에서 옮겨 둔다). */
@@ -453,7 +468,12 @@ export class SessionManager {
       controller: s.controller,
       terminalAttention: s.attention,
       terminalExternal: s.external !== null,
-      pendingPrompts: s.promptQueue.map((p) => ({ id: p.id, text: p.text, hasImages: p.images.length > 0 })),
+      canSteer: this.canAutoSteer(s),
+      canSteerQueued: this.canSteer(s) && s.codexInput?.mode === "ready" && !s.steering,
+      pendingPrompts: s.promptQueue.map((p) => ({
+        id: p.id, text: p.text, hasImages: p.images.length > 0,
+        ...(this.isSending(s, p.id) ? { sending: true } : p.hold ? { hold: p.hold } : {}),
+      })),
       limitWait: s.limitWait
         ? { until: s.limitWait.until, attempts: s.limitWait.attempts, message: s.limitWait.message }
         : null,
@@ -537,9 +557,44 @@ export class SessionManager {
 
   // ===== 프롬프트 큐 =====
 
+  private canSteer(s: Session): boolean {
+    return s.provider === "codex" && s.controller === "app" && !s.limitWait && !s.abort?.signal.aborted &&
+      !!s.codexInput && s.codexInput.mode !== "queueOnly" && (s.status === "running" || s.status === "waiting_permission");
+  }
+
+  private isSending(s: Session, id: string): boolean {
+    return s.steering?.id === id || !!s.codexInput?.pending.has(id);
+  }
+
+  private canAutoSteer(s: Session): boolean {
+    // 앞선 턴에서 밀린 입력창 지시는 추월하지 않는다. 예약 작업과 명시적으로 보류된 건은 별도다.
+    return this.canSteer(s) && !s.promptQueue.some(p => p.codexFollowUp && !p.hold && !this.isSending(s, p.id));
+  }
+
+  /** 디렉터리나 제공자가 달라지면 이전 지시를 새 환경에서 자동 실행하지 않는다. */
+  private pauseCodexInput(s: Session) {
+    if (s.provider !== "codex") return;
+    s.codexInput = undefined;
+    s.steering = undefined;
+    if (!s.promptQueue.length) return;
+    // 예약 작업도 원래 폴더와 제공자에서 실행하도록 대기하던 지시다.
+    for (const p of s.promptQueue) p.hold = "contextChanged";
+    this.persistQueue(s);
+  }
+
+  /** 턴 ID를 기다리거나 연달아 보낸 경우에도 한 건씩, 입력 순서대로 전달한다. */
+  private steerNext(s: Session) {
+    const input = s.codexInput;
+    if (!input?.pending.size || s.steering || input.mode !== "ready" || !this.canSteer(s) ||
+        this.shuttingDown || this.sessions.get(s.tabId) !== s) return;
+    const next = s.promptQueue.find(p => p.codexFollowUp && !p.hold);
+    if (next && input.pending.has(next.id)) void this.queueSteer(s.tabId, next.id);
+    else input.pending.clear();
+  }
+
   queueRemove(tabId: string, id: string): SessionSnapshot {
     const s = this.ensure(tabId);
-    if (s.steering?.id === id) return this.snapshot(tabId);
+    if (this.isSending(s, id)) return this.snapshot(tabId);
     const index = s.promptQueue.findIndex(p => p.id === id);
     if (index !== -1) {
       const [removed] = s.promptQueue.splice(index, 1);
@@ -551,7 +606,7 @@ export class SessionManager {
 
   queueUpdate(tabId: string, id: string, text: string): SessionSnapshot {
     const s = this.ensure(tabId);
-    if (s.steering?.id === id) return this.snapshot(tabId);
+    if (this.isSending(s, id)) return this.snapshot(tabId);
     const p = s.promptQueue.find((x) => x.id === id);
     if (p) {
       p.text = text;
@@ -569,7 +624,7 @@ export class SessionManager {
   async warm(tabId: string): Promise<void> {
     if (this.deps.warmEnabled && !this.deps.warmEnabled()) return;
     const s = this.ensure(tabId);
-    if (!s.cwd || s.controller !== "app" || this.isBusy(tabId)) return;
+    if (!s.cwd || s.controller !== "app" || this.isBusy(tabId) || s.steering) return;
     const req = {
       sessionKey: tabId,
       cwd: s.cwd,
@@ -617,41 +672,58 @@ export class SessionManager {
     const p = s.promptQueue.find((x) => x.id === id);
     const fail = (error: string) => ({ ok: false as const, error, snapshot: this.sessionSnapshot(this.sessions.get(tabId) ?? s) });
     if (!p) return fail(mt("session.error.queueMissing"));
-    if (s.provider !== "codex" || s.controller !== "app" || (s.status !== "running" && s.status !== "waiting_permission"))
+    const input = s.codexInput;
+    if (!this.canSteer(s) || input?.mode !== "ready")
       return fail(mt("session.error.steerCodexOnly"));
     if (s.steering) return fail(mt("session.error.steerBusy"));
     const imageError = storedImageError(p.images, s.provider);
     if (imageError) return fail(imageError);
-    // 보낸 그대로를 기록한다 — 응답을 기다리는 사이 항목이 바뀌어도(수정·삭제는 막지만) 보낸 것과 어긋나지 않게
-    const sent = { text: p.text, images: p.images, userEvent: p.userEvent };
-    const generation = s.historyGeneration;
-    const steering = { id, discardOnFinish: false };
+    const previousHold = p.hold;
+    const steering: Steering = { id, discardOnFinish: false };
     s.steering = steering;
+    // 승인 전에 탭이나 앱이 닫혀도 복원된 요청을 무조건 재실행하지 않는다.
+    p.hold = "unconfirmed";
+    this.persistQueue(s);
+    let error: string | undefined;
+    let uncertain = false;
     try {
-      await (this.deps.steerCodex ?? steerCodexTurn)(tabId, sent.text, sent.images);
+      await (this.deps.steerCodex ?? steerCodexTurn)(tabId, p.text, p.images);
     } catch (e) {
-      if (steering.discardOnFinish) this.deps.store?.discardPromptImages?.(tabId, sent.images);
-      return fail(describeError(e));
-    } finally {
-      if (s.steering === steering) s.steering = undefined;
+      // 시간 초과나 프로세스 종료는 서버가 지시를 거절했다는 뜻이 아니다.
+      uncertain = e instanceof AppServerError;
+      error = describeError(e);
     }
-    if (this.sessions.get(tabId) !== s || s.historyGeneration !== generation) {
-      if (steering.discardOnFinish) this.deps.store?.discardPromptImages?.(tabId, sent.images);
+    // 중단·초기화·전환이 이 요청의 소유권을 끊었다. 뒤늦은 성공도 새 대화에 기록하지 않는다.
+    if (this.sessions.get(tabId) !== s || s.steering !== steering) {
+      if (steering.discardOnFinish) this.deps.store?.discardPromptImages?.(tabId, p.images);
       return fail(mt("session.error.queueMissing"));
     }
-    s.promptQueue = s.promptQueue.filter((x) => x.id !== id);
+    s.steering = undefined;
+    const automatic = input.pending.delete(id);
+    if (error === undefined) {
+      s.promptQueue = s.promptQueue.filter((x) => x.id !== id);
+      this.record(s, { ...p.userEvent, ts: Date.now() });
+    } else {
+      if (!uncertain) p.hold = previousHold;
+      if (automatic && s.codexInput === input) {
+        input.mode = "queueOnly";
+        input.pending.clear();
+      }
+    }
     this.persistQueue(s);
-    this.record(s, { ...sent.userEvent, ts: Date.now() });
+    this.steerNext(s);
     this.deps.onSnapshot?.(tabId, this.snapshot(tabId));
-    this.drainPending(s);
-    return { ok: true, snapshot: this.snapshot(tabId) };
+    if (steering.drain) this.drainPending(s, steering.drain);
+    return error === undefined ? { ok: true, snapshot: this.snapshot(tabId) } : fail(error);
   }
 
   /** 세션이 놀고 있을 때(복원됐거나 오류로 끝난 뒤) 큐 맨 앞을 지금 보낸다. 진행 중이면 아무것도 안 한다. */
-  queueSendNext(tabId: string): SessionSnapshot {
+  queueSendNext(tabId: string, expectedId?: string): SessionSnapshot {
     const s = this.ensure(tabId);
     // 사용자가 직접 누른 것이므로 오류로 멈춘 상태에서도 보낸다(자동 drain 은 정상 종료 뒤에만).
-    this.drainPending(s, { allowError: true });
+    const first = s.promptQueue.find(p => !this.isSending(s, p.id));
+    if (!first || (expectedId !== undefined && first.id !== expectedId)) return this.snapshot(tabId);
+    this.drainPending(s, { confirmedId: first.id });
     return this.snapshot(tabId);
   }
 
@@ -671,13 +743,21 @@ export class SessionManager {
     return saved;
   }
 
-  /** 턴이 정상 종료됐을 때: 큐 맨 앞을 보낸다. 오류로 끝났으면 멈춰 두고 사용자에게 맡긴다(allowError 는 "지금 보내기" 전용). */
-  private drainPending(s: Session, opts: { allowError?: boolean } = {}) {
+  /** 정상 종료 뒤에는 자동으로, 오류 뒤에는 "지금 보내기"를 누른 경우에만 큐 맨 앞을 보낸다. */
+  private drainPending(s: Session, opts: DrainOptions = {}) {
     // release() 로 내려간 세션 객체(탭 닫기·삭제)는 더 이상 이 매니저의 것이 아니다 — 큐를 소비하지 않고 디스크에 남긴다.
     if (this.sessions.get(s.tabId) !== s) return;
-    const restable = s.status === "idle" || (opts.allowError && s.status === "error");
-    if (this.shuttingDown || s.controlBusy || s.steering || s.controller !== "app" || s.limitWait || !restable || s.promptQueue.length === 0 || this.isBusy(s.tabId)) return;
+    const manual = opts.confirmedId !== undefined;
+    const restable = s.status === "idle" || (manual && s.status === "error");
+    if (this.shuttingDown || s.controlBusy || s.controller !== "app" || s.limitWait || !restable || s.promptQueue.length === 0 || this.isBusy(s.tabId)) return;
+    // 턴이 먼저 끝나면 승인 여부가 정해진 뒤 한 번만 보낸다. 거절돼도 큐에 갇히지 않는다.
+    if (s.steering) {
+      // 확인을 기다리는 사이에 사용자가 앞 항목을 삭제하고 다음 항목을 다시 선택할 수 있다.
+      if (manual || !s.steering.drain) s.steering.drain = opts;
+      return;
+    }
     const next = s.promptQueue[0];
+    if ((next.hold || s.status === "error") && opts.confirmedId !== next.id) return;
     const imageError = storedImageError(next.images, s.provider);
     if (imageError) {
       this.record(s, {
@@ -725,7 +805,7 @@ export class SessionManager {
     if (s.provider === "agy") return { ok: false, error: mt("session.error.agyTerminalUnsupported") };
     if (s.controller === "terminal")
       return { ok: true, snapshot: this.snapshot(tabId) };
-    if (this.isBusy(tabId))
+    if (this.isBusy(tabId) || s.steering)
       return {
         ok: false,
         error: mt("session.error.terminalAfterTurn"),
@@ -875,7 +955,7 @@ export class SessionManager {
     // agy 기록 동기화는 아직 없다. Claude/Codex 기록을 잘못 붙이지 않는다.
     if (provider === "agy") return;
     const s = this.ensure(tabId);
-    if (s.controller !== "app" || this.isBusy(tabId) || s.external) return;
+    if (s.controller !== "app" || this.isBusy(tabId) || s.steering || s.external) return;
     if (s.provider !== provider) {
       // 조용히 넘기면 "터미널에서 띄웠는데 채팅에 아무것도 안 뜬다" 로 보인다 — 이유를 채팅에 남긴다.
       this.record(s, {
@@ -1301,7 +1381,7 @@ export class SessionManager {
     if (s.provider !== "codex" || s.controller !== "app") throw new MsgError("session.msg.codexControl.codexOnly");
     if (!s.cwd) throw new Error(mt("session.error.cwdFirst"));
     if (s.controlBusy) throw new MsgError("session.msg.codexControl.busy");
-    if (this.isBusy(tabId) && !["goal", "status", "usage", "ps", "stop", "mcp", "hooks", "plugins", "debug-config"].includes(command)) throw new MsgError("session.msg.codexControl.busy");
+    if ((this.isBusy(tabId) || s.steering) && !["goal", "status", "usage", "ps", "stop", "mcp", "hooks", "plugins", "debug-config"].includes(command)) throw new MsgError("session.msg.codexControl.busy");
     let goalObjective: string | undefined;
     if (command === "goal") {
       try {
@@ -1382,6 +1462,7 @@ export class SessionManager {
     const meta: Parameters<NonNullable<SessionManagerDeps["onMeta"]>>[1] = {};
     if (patch.provider && patch.provider !== s.provider) {
       // provider 가 바뀌면 이전 provider 의 세션 id 는 의미가 없다. 살아 있던 Claude 프로세스도 내린다.
+      this.pauseCodexInput(s);
       closeProviderSessions(tabId);
       s.provider = patch.provider;
       s.effort = undefined; meta.effort = undefined;
@@ -1401,6 +1482,7 @@ export class SessionManager {
     // 같은 폴더를 다르게 적은 것(Windows 의 C:\Repo 와 c:/repo)은 바뀐 게 아니다 — 세션을 버리지 않는다
     if (patch.cwd !== undefined && !sameCwdOrNull(patch.cwd, s.cwd)) {
       // 작업 경로가 바뀌면 provider 세션은 새로 시작한다 (기록은 그대로). 살아 있던 프로세스는 옛 cwd 것이라 내린다.
+      this.pauseCodexInput(s);
       closeProviderSessions(tabId);
       s.cwd = patch.cwd;
       s.codexGoal = null;
@@ -1446,6 +1528,7 @@ export class SessionManager {
   inheritCwd(tabId: string, cwd: string | null): void {
     const s = this.sessions.get(tabId);
     if (!s || sameCwdOrNull(s.cwd, cwd)) return;
+    this.pauseCodexInput(s);
     closeProviderSessions(tabId);
     s.cwd = cwd;
     s.sessionId = null;
@@ -1504,7 +1587,8 @@ export class SessionManager {
   ): SessionSnapshot {
     const s = this.ensure(tabId);
     if (s.controlBusy) throw new MsgError("session.msg.codexControl.busy");
-    if (this.isBusy(tabId)) this.abort(tabId);
+    this.pauseCodexInput(s);
+    if (this.isBusy(tabId)) this.abort(tabId, { keepQueue: s.provider === "codex" });
     const events = this.events(tabId);
     const written = opts.preserveContext ? (opts.summary ?? "").trim() : "";
     const handoff = written
@@ -1578,6 +1662,7 @@ export class SessionManager {
     text: string,
     images: StoredChatImage[],
     userEvent: ChatEvent,
+    options: { steerIfBusy?: boolean } = {},
   ): Promise<{ ok: true; queued: boolean; pending?: boolean } | { ok: false; error: string }> {
     const s = this.ensure(tabId);
     const imageError = storedImageError(images, s.provider);
@@ -1589,12 +1674,16 @@ export class SessionManager {
         error: mt("session.error.terminalControlling"),
       };
     if (!s.cwd) return { ok: false, error: mt("session.error.noCwd") };
-    if (this.isBusy(tabId) || s.limitWait) {
-      // 턴 진행 중(또는 한도 재시도 대기 중): 큐에 넣고, 이 턴이 끝나면 자동으로 보낸다.
+    if (this.isBusy(tabId) || s.limitWait || s.steering) {
+      // 바로 전달할 메시지도 서버가 받을 때까지 저장한다. 실패하면 일반 대기열에 남는다.
       if (s.promptQueue.length >= MAX_PROMPT_QUEUE)
         return { ok: false, error: mt("session.error.queueFull", { max: MAX_PROMPT_QUEUE }) };
-      s.promptQueue.push({ id: randomUUID(), text, images, userEvent });
-      this.persistQueue(s);
+      const id = randomUUID();
+      const followUp = options.steerIfBusy && s.provider === "codex";
+      if (followUp && this.canAutoSteer(s)) s.codexInput?.pending.add(id);
+      s.promptQueue.push({ id, text, images, userEvent, ...(followUp ? { codexFollowUp: true } : {}) });
+      this.steerNext(s);
+      if (s.steering?.id !== id) this.persistQueue(s);
       this.deps.onSnapshot?.(tabId, this.snapshot(tabId));
       return { ok: true, queued: false, pending: true };
     }
@@ -1637,15 +1726,17 @@ export class SessionManager {
       turn.prompt += this.deps.taskContext?.(s.tabId, s.cwd) ?? "";
     const abort = new AbortController();
     s.abort = abort;
+    const input: CodexInput = { mode: turn.nativeAction ? "queueOnly" : "starting", pending: new Set() };
+    if (s.provider === "codex") s.codexInput = input;
     s.ambientStopped = false;
     // 사용자가 새로 말을 걸었다. 이건 이어받은 턴이 아니다 — 지난 백그라운드 표시를 물려주지 않는다.
     s.ambientFromBg = false;
     s.bgTaskFinished = false;
     s.startedAt ??= Date.now();
     s.turnStartedAt = Date.now();
-    // 턴 시작 시각을 렌더러가 바로 알게(진행 줄의 경과 시간 기준)
-    this.deps.onSnapshot?.(s.tabId, this.snapshot(s.tabId));
     this.setStatus(s, "running");
+    // 턴 시작 시각과 현재 턴에 직접 전송할 수 있는지를 렌더러에 알린다.
+    this.deps.onSnapshot?.(s.tabId, this.snapshot(s.tabId));
 
     // 한도 도달 감지: 오류 텍스트(turn_result/error) + rate_limit_event 의 거절 리셋 시각
     let limitText: string | null = null;
@@ -1654,6 +1745,8 @@ export class SessionManager {
     // 그래야 "앞 작업이 됐다" 는 전제로 큐의 다음 지시가 자동으로 나가지 않는다(사용자는 "지금 보내기" 로 이어갈 수 있다).
     let turnFailed = false;
     const emit = (e: ChatEvent) => {
+      // 같은 알림 묶음에서 /goal 의 다음 턴이 시작되기도 한다. finally 전에 소유권을 종료한다.
+      if (e.type === "turn_result" && s.codexInput === input) s.codexInput = undefined;
       // Skill·Agent 카드가 열리면 companion Codex 의 rollout 을 찾기 시작하고, 그 카드가 끝나면 멈춘다
       if (s.provider === "claude" && e.type === "tool_use" && !e.partial && !e.preview && AGENT_TOOLS.has(e.name) && !s.companion) this.startCompanion(s, e.toolUseId);
       if (e.type === "tool_result" && s.companion?.parentToolUseId === e.toolUseId) this.stopCompanion(s);
@@ -1704,6 +1797,13 @@ export class SessionManager {
             effort: s.effort,
             codexMode: s.codexMode,
             nativeAction: turn.nativeAction,
+            onSteerReady: available => {
+              if (s.codexInput !== input || abort.signal.aborted || this.sessions.get(s.tabId) !== s) return;
+              input.mode = available ? "ready" : "queueOnly";
+              if (available) this.steerNext(s);
+              else input.pending.clear();
+              this.deps.onSnapshot?.(s.tabId, this.snapshot(s.tabId));
+            },
             onGoalChanged: (goal) => this.codexGoalChanged(s, goal),
             requestAmbientPermission: (request) => this.waitPermission(s, request, new AbortController().signal),
             abort,
@@ -1871,8 +1971,10 @@ export class SessionManager {
       s.limitAttempts = 0;
       did = true;
     }
+    s.codexInput = undefined;
     if (s.promptQueue.length > 0 && !opts.keepQueue) {
       const steering = s.steering;
+      s.steering = undefined;
       const discarded = s.promptQueue.filter(p => p.id !== steering?.id).flatMap(p => p.images);
       s.promptQueue = [];
       if (this.persistQueue(s, discarded) && steering) steering.discardOnFinish = true;
@@ -1992,7 +2094,10 @@ export class SessionManager {
       }
       s.status = status;
       if (s.provider === "codex") {
-        if (status === "running") s.turnStartedAt ??= Date.now();
+        if (status === "running") {
+          s.turnStartedAt ??= Date.now();
+          s.codexInput ??= { mode: "ready", pending: new Set() };
+        } else if (status === "idle" || status === "error") s.codexInput = undefined;
         this.deps.onStatus?.(tabId, status);
         this.deps.onSnapshot?.(tabId, this.snapshot(tabId));
       }
@@ -2065,6 +2170,7 @@ export class SessionManager {
   resetSession(tabId: string): void {
     const s = this.sessions.get(tabId);
     if (!s || s.sessionId === null) return;
+    this.pauseCodexInput(s);
     closeProviderSessions(tabId);
     s.sessionId = null;
     this.deps.onMeta?.(tabId, { sessionId: null });
@@ -2077,11 +2183,11 @@ export class SessionManager {
     this.deps.onResetSession?.(tabId);
     s.completionPreview.reset();
     s.historyGeneration++;
-    s.steering = undefined;
+    s.codexInput = undefined;
     this.historyReads.delete(tabId);
     this.externalCliExited(tabId);
     if (s.controller === "terminal") this.detachTerminal(tabId);
-    if (this.isBusy(tabId)) this.abort(tabId);
+    if (this.isBusy(tabId) || s.steering) this.abort(tabId);
     closeProviderSessions(tabId);
     s.events = this.deps.store ? null : [];
     s.hasUser = false;
@@ -2240,6 +2346,7 @@ export class SessionManager {
   }
 
   private setStatus(s: Session, status: SessionStatus) {
+    if (status === "idle" || status === "error") s.codexInput = undefined;
     s.status = status;
     this.record(s, { type: "status", ts: Date.now(), status });
     this.deps.onStatus?.(s.tabId, status);

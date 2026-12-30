@@ -53,6 +53,7 @@ export function Composer({
   disabled,
   focused = true,
   running,
+  steerable = false,
   runningHint,
   providerLabel,
   imagesDisabledReason,
@@ -93,6 +94,7 @@ export function Composer({
   /** disabled 일 때 보여 줄 안내. 기본은 작업 경로 안내. */
   disabledText?: string;
   running: boolean;
+  steerable?: boolean;
   /** 턴이 돌 때 입력창에 보일 안내(없으면 기본 문구). 하위 에이전트·외부 프로세스가 턴을 잡고 있을 때 상황을 알린다. */
   runningHint?: string;
   providerLabel: string;
@@ -327,7 +329,7 @@ export function Composer({
     return () => ro.disconnect();
   }, [autosize]);
 
-  // 턴 진행 중에도 보낼 수 있다: main 이 프롬프트 큐에 넣고 턴이 끝나면 자동 전송한다.
+  // 진행 중인 턴에 전달할 수 없을 때는 main이 대기열에 보관한다.
   const submit = useCallback(async () => {
     const trimmed = text.trim();
     if ((!trimmed && images.length === 0 && files.length === 0) || disabled || dictation.busy) return;
@@ -677,7 +679,7 @@ export function Composer({
               disabled
                 ? (disabledText ?? t("chat.composer.placeholderNeedCwd"))
                 : dictation.busy ? "" : running
-                  ? (runningHint ?? t("chat.composer.placeholderQueue"))
+                  ? (steerable ? t("chat.composer.placeholderSteer") : runningHint ?? t("chat.composer.placeholderQueue"))
                   : prediction ? "" : t("chat.composer.placeholder")
             }
             className="block w-full resize-none bg-transparent px-4 pb-1 pt-3.5 text-[13.5px] leading-6 outline-none placeholder:text-muted disabled:opacity-50"
@@ -744,36 +746,36 @@ export function Composer({
           {onOpenModel && <button ref={modelButtonRef} type="button" onClick={onOpenModel} title={t("nav.modelPicker.title")} aria-label={t("nav.modelPicker.title")} aria-haspopup="dialog" aria-expanded={modelPickerOpen} className="flex min-w-0 max-w-[45%] items-center gap-1 rounded-md px-2 py-1.5 text-sm text-fg hover:bg-panel-2"><span className="truncate">{modelLabel || t("session.model.default")}</span><Icon name="chevronDown" size={14} className="text-muted" /></button>}
           {onOpenContext && <ContextGauge percent={contextPercent} onOpen={onOpenContext} />}
           {dictation.mic}
-          {running ? (
-            <>
-              {canSend && (
-                <button
-                  onClick={() => void submit()}
-                  className="ml-2 flex h-8 shrink-0 items-center gap-1.5 rounded-md border border-line px-3 text-fg hover:bg-panel-2"
-                  title={t("chat.composer.queueHint")}
-                  data-queue-add
-                >
-                  <Icon name="clock" size={12} />
-                  <span className="hidden @[440px]:inline">{t("chat.composer.queue")}</span>
-                </button>
-              )}
-              <button
-                onClick={onAbort}
-                className="ml-2 flex h-8 shrink-0 items-center gap-1.5 rounded-md border border-err/50 px-3 text-err hover:bg-err/10"
-                title={t("chat.composer.abortHint")}
-              >
-                <Icon name="x" size={12} />
-                <span className="hidden @[440px]:inline">{t("chat.composer.abort")}</span>
-              </button>
-            </>
-          ) : (
+          {running && !steerable && canSend && (
+            <button
+              onClick={() => void submit()}
+              className="ml-2 flex h-8 shrink-0 items-center gap-1.5 rounded-md border border-line px-3 text-fg hover:bg-panel-2"
+              title={t("chat.composer.queueHint")}
+              data-queue-add
+            >
+              <Icon name="clock" size={12} />
+              <span className="hidden @[440px]:inline">{t("chat.composer.queue")}</span>
+            </button>
+          )}
+          {(!running || (steerable && canSend)) && (
             <button
               onClick={() => void submit()}
               disabled={!canSend}
               className="ml-2 flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-primary text-on-primary hover:bg-primary-hover disabled:opacity-40"
-              title={t("chat.composer.sendHint")}
+              title={t(steerable ? "chat.composer.steerHint" : "chat.composer.sendHint")}
+              data-send-now={steerable ? "" : undefined}
             >
               <Icon name="arrowUp" size={15} strokeWidth={2.2} />
+            </button>
+          )}
+          {running && (
+            <button
+              onClick={onAbort}
+              className="ml-2 flex h-8 shrink-0 items-center gap-1.5 rounded-md border border-err/50 px-3 text-err hover:bg-err/10"
+              title={t("chat.composer.abortHint")}
+            >
+              <Icon name="x" size={12} />
+              <span className="hidden @[440px]:inline">{t("chat.composer.abort")}</span>
             </button>
           )}
         </div>
