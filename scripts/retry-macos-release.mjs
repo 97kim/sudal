@@ -1,0 +1,175 @@
+import { readFile, appendFile } from 'node:fs/promises';
+import { pathToFileURL } from 'node:url';
+import { setTimeout as sleep } from 'node:timers/promises';
+
+const MAX_RETRIES = 5;
+const WAIT_TIMEOUT_MS = 65 * 60_000;
+const POLL_MS = 30_000;
+const RELEASE_PATH = '.github/workflows/release.yml';
+const MAC_JOB = 'build (mac)';
+const RUNNER_UNAVAILABLE = /^The job was not acquired by Runner of type hosted even after multiple attempts\.?$/i;
+// Github가 실제 잡에 표시한 할당 오류만 판별한다. 용량 경고( notice )나
+// 일반적인 "Internal server error" 단독 문자열, timeout, 사용자 취소는 부족하다.
+
+function trustedRelease(run, repository) {
+  return run?.name === 'release' && run.path === RELEASE_PATH &&
+    run.head_repository?.full_name === repository &&
+    ((run.event === 'workflow_dispatch' && run.head_branch === 'main') ||
+      (run.event === 'push' && typeof run.head_branch === 'string' && /^v\d+\.\d+\.\d+(?:[-+].+)?$/.test(run.head_branch)));
+}
+
+function endedUnsuccessfully(run) {
+  return run.status === 'completed' && ['failure', 'cancelled'].includes(run.conclusion);
+}
+
+function sameAttempt(a, b) {
+  return a.id === b.id && a.run_attempt === b.run_attempt &&
+    a.head_sha === b.head_sha && a.status === b.status && a.conclusion === b.conclusion;
+}
+
+export function checkRunId(job, repository) {
+  const prefix = 'https://api.github.com/repos/' + repository + '/check-runs/';
+  const url = job?.check_run_url;
+  if (typeof url !== 'string' || !url.startsWith(prefix)) return null;
+  const id = url.slice(prefix.length);
+  return /^\d+$/.test(id) ? id : null;
+}
+
+export function isUnassignedMacJob(job) {
+  return job?.name === MAC_JOB && job.status === 'completed' &&
+    ['failure', 'cancelled'].includes(job.conclusion) &&
+    (job.runner_id === 0 || job.runner_id === null) &&
+    (job.runner_name === '' || job.runner_name === null) &&
+    Array.isArray(job.steps) && job.steps.length === 0;
+}
+
+export function isRunnerAcquisitionFailure(job, annotations) {
+  return isUnassignedMacJob(job) && Array.isArray(annotations) &&
+    annotations.some(a => a.annotation_level === 'failure' &&
+      typeof a.message === 'string' && RUNNER_UNAVAILABLE.test(a.message.trim()));
+}
+
+async function waitForAttempt(path, previous, { request, sleep, now }) {
+  const deadline = now() + WAIT_TIMEOUT_MS;
+  while (now() < deadline) {
+    const run = await request(path);
+    // 동일 run에 수동 재시도가 겹치거나 head가 변경된 경우 제어권을 놓는다.
+    if (run.id !== previous.id || run.head_sha !== previous.head_sha ||
+        run.run_attempt > previous.run_attempt + 1) return null;
+    if (run.run_attempt === previous.run_attempt + 1 && run.status === 'completed') return run;
+    await sleep(POLL_MS);
+  }
+  throw new Error('재시도 결과 확인 시간 초과. 실행 중일 수 있으므로 추가 재시도하지 않습니다.');
+}
+
+export async function retryMacRelease({ event, repository }, deps) {
+  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository ?? '')) throw new Error('Invalid repository');
+  const { request, sleep, now = Date.now, report = console.log } = deps;
+  const initial = event?.workflow_run;
+  let retries = 0;
+  const finish = (reason) => {
+    report(reason);
+    return { retries, reason };
+  };
+  if (event?.action !== 'completed' || !trustedRelease(initial, repository) ||
+      initial.run_attempt !== 1 || !endedUnsuccessfully(initial) ||
+      !Number.isSafeInteger(initial.id) || !Number.isSafeInteger(initial.workflow_id) ||
+      !Number.isSafeInteger(initial.run_number) || !/^[a-f0-9]{40}$/.test(initial.head_sha ?? '')) {
+    return finish('최초 release 완료(실패/취소) 이벤트가 아니므로 재시도하지 않습니다.');
+  }
+
+  const root = 'repos/' + repository;
+  const runPath = root + '/actions/runs/' + initial.id;
+  let run = await request(runPath);
+  if (!sameAttempt(run, initial)) return finish('이미 실행 상태가 바뀌어 재시도하지 않습니다.');
+
+  while (true) {
+    if (!trustedRelease(run, repository)) return finish('현재 run의 릴리스 출처가 일치하지 않습니다.');
+    if (run.status === 'completed' && run.conclusion === 'success') return finish('릴리스 성공.');
+    if (!endedUnsuccessfully(run)) return finish('릴리스가 실패/취소 완료 상태가 아닙니다.');
+
+    const { total_count, jobs } = await request(runPath + '/attempts/' + run.run_attempt + '/jobs?per_page=100');
+    if (!Array.isArray(jobs) || jobs.length !== total_count) return finish('잡 목록을 모두 확인할 수 없어 재시도하지 않습니다.');
+    const macs = jobs.filter(j => j.name === MAC_JOB);
+    // 재실행에서는 성공한 prepare/Windows가 현재 attempt 목록에 없을 수 있다.
+    // 함께 실패한 다른 잡은 자동 재시도 범위 밖이므로 멈춘다.
+    if (jobs.some(j => j.name !== MAC_JOB && ['failure', 'cancelled', 'timed_out', 'action_required'].includes(j.conclusion))) {
+      return finish('macOS 이외의 실패가 있어 수동 확인이 필요합니다.');
+    }
+    if (macs.length !== 1 || !isUnassignedMacJob(macs[0])) {
+      return finish('macOS 러너 미할당 상태가 아닙니다. 코드/테스트 오류 또는 일반 취소는 재시도하지 않습니다.');
+    }
+    const mac = macs[0];
+    const check = checkRunId(mac, repository);
+    if (!check || !Number.isSafeInteger(mac.id)) return finish('잡 ID 또는 검사 ID를 확인할 수 없습니다.');
+    const annotations = await request(root + '/check-runs/' + check + '/annotations?per_page=100');
+    if (!isRunnerAcquisitionFailure(mac, annotations)) return finish('확인된 호스팅 러너 할당 실패 annotation이 없습니다.');
+    if (retries >= MAX_RETRIES) {
+      throw new Error('macOS 러너 할당 실패 자동 재시도 5회 소진. 기존 release에서 수동 확인이 필요합니다.');
+    }
+
+    // 바로 재요청하지 않고 부하에 여유를 준다 (1, 2, 3, 4, 5분).
+    report('macOS 호스팅 러너 미할당 확인: run ' + run.id + ', job ' + mac.id +
+      ', 자동 재시도 ' + (retries + 1) + '/' + MAX_RETRIES);
+    await sleep((retries + 1) * 60_000);
+
+    // 기존 release는 publish concurrency를 공유한다. 더 새 릴리스나 다른
+    // 활성 릴리스가 있다면 과거 릴리스를 끼워 넣지 않는다.
+    const recent = await request(root + '/actions/workflows/' + initial.workflow_id + '/runs?per_page=100');
+    if (!Array.isArray(recent.workflow_runs) || !recent.workflow_runs.some(r => r.id === run.id) ||
+        recent.workflow_runs.some(r => r.id !== run.id && trustedRelease(r, repository) &&
+          (r.run_number > run.run_number || r.status !== 'completed'))) {
+      return finish('다른 활성 릴리스 또는 더 새 릴리스가 있어 이전 릴리스를 자동 재시도하지 않습니다.');
+    }
+    const current = await request(runPath);
+    if (!sameAttempt(current, run)) return finish('다른 실행 또는 수동 재시도가 이미 시작됐습니다.');
+
+    // GitHub의 개별 job 재시도는 해당 job에 의존하는 verify/publish도 원래
+    // 조건대로 재개한다. 전체 workflow 또는 Windows 성공 잡은 재실행하지 않는다.
+    // POST가 실패/응답 불명일 때 자동 반복하지 않는다.
+    await request(root + '/actions/jobs/' + mac.id + '/rerun', 'POST');
+    retries++;
+    report('개별 macOS 잡 재시도 요청 수락: ' + mac.id);
+    const next = await waitForAttempt(runPath, run, { request, sleep, now });
+    if (!next) return finish('다른 재실행이 감지되어 제어 작업을 종료합니다.');
+    run = next;
+  }
+}
+
+async function main() {
+  if (process.env.GITHUB_EVENT_NAME !== 'workflow_run' || !process.env.GH_TOKEN) {
+    throw new Error('GitHub workflow_run context and GH_TOKEN are required');
+  }
+  const event = JSON.parse(await readFile(process.env.GITHUB_EVENT_PATH, 'utf8'));
+  const repository = process.env.GITHUB_REPOSITORY;
+  async function request(path, method = 'GET') {
+    // 신뢰하는 고정 API 호스트와 검증한 ID만 사용한다. 응답 본문/토큰은
+    // 실패 로그에 출력하지 않고, POST를 자동 재전송하지 않는다.
+    const res = await fetch('https://api.github.com/' + path, {
+      method,
+      redirect: 'error',
+      signal: AbortSignal.timeout(30_000),
+      headers: {
+        Authorization: 'Bearer ' + process.env.GH_TOKEN,
+        Accept: 'application/vnd.github+json',
+        'X-GitHub-Api-Version': '2022-11-28',
+      },
+    });
+    if (!res.ok) throw new Error('GitHub API ' + method + ' ' + path + ' failed: HTTP ' + res.status);
+    if (method === 'POST') return;
+    return res.json();
+  }
+  const lines = [];
+  try {
+    await retryMacRelease({ event, repository }, { request, sleep, report: line => { console.log(line); lines.push(line); } });
+  } catch (error) {
+    lines.push(error.message);
+    throw error;
+  } finally {
+    if (process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, lines.join('\n') + '\n');
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch(error => { console.error(error.message); process.exitCode = 1; });
+}

@@ -1,0 +1,62 @@
+name: retry-macos-release
+
+on:
+  # 최초 release 완료 이벤트가 제어 작업을 시작한다. 재시도 완료 이벤트에
+  # 의존하지 않고, 제어 작업이 해당 run 하나의 상태를 기다린다.
+  workflow_run:
+    workflows: [release]
+    types: [completed]
+  pull_request:
+    paths:
+      - '.github/workflows/retry-macos-release.yml'
+      - 'scripts/retry-macos-release*.mjs'
+
+permissions: {}
+
+jobs:
+  test:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node --test scripts/retry-macos-release.test.mjs
+
+  retry:
+    # PR의 release 실행에는 쓰기 가능한 후속 작업을 만들지 않는다.
+    if: >-
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      github.event.workflow_run.run_attempt == 1 &&
+      (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch') &&
+      (github.event.workflow_run.conclusion == 'failure' || github.event.workflow_run.conclusion == 'cancelled')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    concurrency:
+      group: retry-macos-release-${{ github.event.workflow_run.id }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      actions: write
+      checks: read
+    steps:
+      # workflow_run의 기본 브랜치 코드를 사용한다. 원래 run의 PR/태그
+      # 코드나 artifact를 가져와 쓰기 토큰으로 실행하지 않는다.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node --test scripts/retry-macos-release.test.mjs
+      - name: Retry hosted macOS runner acquisition failures
+        run: node scripts/retry-macos-release.mjs
+        env:
+          GH_TOKEN: ${{ github.token }}
