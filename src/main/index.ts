@@ -2288,10 +2288,10 @@ async function handleChatSend(
     return { ok: false, error: mt("session.error.agyImagesUnsupported") };
   const prepared = prepareChatImages(payload?.images, provider);
   if (!prepared.ok) return { ok: false, error: prepared.error };
-  return sendChatMessage(tabId, payload?.text ?? "", prepared.prepared);
+  return sendChatMessage(tabId, payload?.text ?? "", prepared.prepared, payload?.steerIfBusy === true);
 }
 
-async function sendChatMessage(tabId: string, input: string, images: PreparedChatImage[] = []): Promise<ChatSendResult> {
+async function sendChatMessage(tabId: string, input: string, images: PreparedChatImage[] = [], steerIfBusy = false): Promise<ChatSendResult> {
   const text = input.trim();
   const { provider } = sessions.snapshot(tabId);
   if (provider === "codex" && isCodexSlashCommand(text)) return { ok: false, error: mt("session.msg.codexControl.unsupported", { command: text.split(/\s/)[0] }) };
@@ -2318,7 +2318,7 @@ async function sendChatMessage(tabId: string, input: string, images: PreparedCha
     id: `u-${ts}-${Math.random().toString(36).slice(2, 8)}`,
     text,
     images: saved.stored.length > 0 ? toHistoryImages(tabId, saved.stored) : undefined,
-  });
+  }, { steerIfBusy });
   if (!result.ok) discardChatImageFiles(saved.stored.map(({ filePath }) => filePath));
   return result;
 }
@@ -2976,7 +2976,10 @@ function registerIpc() {
     if (typeof tabId !== "string" || typeof id !== "string") throw new Error(mt("main.error.badArgs"));
     return sessions.queueRemove(tabId, id);
   });
-  ipcMain.handle(IPC.chatQueueSendNext, (_e, tabId: string) => sessions.queueSendNext(tabId));
+  ipcMain.handle(IPC.chatQueueSendNext, (_e, tabId: string, expectedId: string) => {
+    if (typeof tabId !== "string" || typeof expectedId !== "string") throw new Error(mt("main.error.badArgs"));
+    return sessions.queueSendNext(tabId, expectedId);
+  });
   ipcMain.handle(IPC.chatFork, (_e, tabId: string, pointId: string) => {
     if (typeof tabId !== "string" || typeof pointId !== "string") throw new Error(mt("main.error.badArgs"));
     return forkTab(tabId, pointId);

@@ -756,6 +756,8 @@ export interface ChatImageDto {
 export interface ChatSendDto {
   text: string;
   images?: ChatImageDto[];
+  /** 채팅 입력창에서 보낸 후속 지시는 진행 중인 작업에 바로 전달한다. */
+  steerIfBusy?: boolean;
 }
 
 export type ChatSendResult =
@@ -767,6 +769,9 @@ export interface PendingPromptDto {
   id: string;
   text: string;
   hasImages: boolean;
+  sending?: boolean;
+  /** 자동 실행을 멈추고 사용자가 직접 다시 보내거나 삭제할 때까지 보관한다. */
+  hold?: "unconfirmed" | "contextChanged";
 }
 
 export interface SessionConfigDto {
@@ -779,6 +784,8 @@ export interface SessionConfigDto {
 }
 
 export interface SessionSnapshotDto extends SessionConfigDto {
+  canSteer?: boolean;
+  canSteerQueued?: boolean;
   codexGoal?: import("./codex-controls").CodexGoal | null;
   tabId: string;
   status: SessionStatus;
@@ -1046,7 +1053,7 @@ export interface SudalApi {
     queueRemove(tabId: string, id: string): Promise<SessionSnapshotDto>;
     queueUpdate(tabId: string, id: string, text: string): Promise<SessionSnapshotDto>;
     /** 세션이 놀고 있을 때 대기열 맨 앞을 지금 보낸다(앱 재시작으로 복원된 지시 등). */
-    queueSendNext(tabId: string): Promise<SessionSnapshotDto>;
+    queueSendNext(tabId: string, expectedId: string): Promise<SessionSnapshotDto>;
     /** Codex 가 작업 중일 때 대기열의 지시를 돌고 있는 턴에 바로 끼워 넣는다. 실패하면 대기열에 남고 error 가 온다. */
     queueSteer(tabId: string, id: string): Promise<{ ok: boolean; error?: string; snapshot: SessionSnapshotDto }>;
     /** 이 턴(분기 지점 id)까지의 대화를 새 탭으로 갈라 이어 간다. 원래 탭은 그대로다. */

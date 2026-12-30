@@ -230,7 +230,7 @@ const api: SudalApi = {
       ipcRenderer.invoke(IPC.chatQueueRemove, tabId, id),
     queueUpdate: (tabId: string, id: string, text: string) =>
       ipcRenderer.invoke(IPC.chatQueueUpdate, tabId, id, text),
-    queueSendNext: (tabId: string) => ipcRenderer.invoke(IPC.chatQueueSendNext, tabId),
+    queueSendNext: (tabId: string, expectedId: string) => ipcRenderer.invoke(IPC.chatQueueSendNext, tabId, expectedId),
     queueSteer: (tabId: string, id: string) => ipcRenderer.invoke(IPC.chatQueueSteer, tabId, id),
     fork: (tabId: string, pointId: string) => ipcRenderer.invoke(IPC.chatFork, tabId, pointId),
     exportMarkdown: (tabId: string) =>

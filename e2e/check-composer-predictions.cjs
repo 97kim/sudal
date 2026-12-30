@@ -30,6 +30,7 @@ function fakeCodex(log, routeOverride) {
   if (!args.includes('app-server')) process.exit(1);
   let n = 0;
   let currentUser = '';
+  const notify = (method, params) => send({ method, params: { threadId: 'fixture-thread', ...params } });
   require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
     const req = JSON.parse(line);
     if (req.id === undefined) return;
@@ -43,17 +44,43 @@ function fakeCodex(log, routeOverride) {
         ...(fs.existsSync(routeOverride) ? { chatgpt_base_url: 'https://gateway.example.invalid/codex' } : {}),
       } });
     }
+    if (req.method === 'turn/steer') {
+      const { threadId, expectedTurnId, input } = req.params;
+      const user = input.find(item => item.type === 'text').text;
+      record({ type: 'steer', user, threadId, expectedTurnId });
+      if (user === '수신 확인 누락') {
+        // The server acted on the input, but its RPC acknowledgement was lost.
+        notify('item/completed', { turnId: expectedTurnId, item: { type: 'agentMessage', id: 'applied', text: '요청 반영 완료' } });
+        notify('turn/completed', { turn: { id: expectedTurnId, status: 'completed' } });
+        return;
+      }
+      if (user === '종료 직전 요청') {
+        notify('turn/completed', { turn: { id: expectedTurnId, status: 'completed' } });
+        return setTimeout(() => send({ id: req.id, error: { code: -32600, message: 'Turn already ended' } }), 80);
+      }
+      return reply({ turnId: expectedTurnId });
+    }
     if (req.method !== 'turn/start') return reply({ data: [], goal: null });
     const id = 'fixture-turn-' + ++n;
     const text = req.params.input.find(item => item.type === 'text').text;
     currentUser = text;
-    record({ type: 'userTurn', text });
+    record({ type: 'userTurn', text, id });
+    if (text === '진행 중에 추가할 작업') {
+      // Hold the turn ID until the composer has already sent its first follow-up.
+      const gate = setInterval(() => {
+        if (!fs.existsSync(log + '.start')) return;
+        clearInterval(gate);
+        notify('turn/started', { turn: { id } });
+        reply({ turn: { id } });
+      }, 25);
+      return;
+    }
     reply({ turn: { id } });
-    const notify = (method, params) => send({ method, params: { threadId: 'fixture-thread', ...params } });
     notify('turn/started', { turn: { id } });
     setTimeout(() => {
       notify('item/completed', { turnId: id, item: { type: 'agentMessage', id: 'answer-' + n, text: '테스트가 한 개 빠져 있습니다.' } });
       notify('turn/completed', { turn: { id, status: 'completed' } });
+      record({ type: 'completed', user: text });
     }, 60);
   });
 }
@@ -228,8 +255,52 @@ function fakeCodex(log, routeOverride) {
     assert.ok(!readLog().some(r => r.type === 'routeCheck' && r.user === '에디터가 열린 상태의 요청'));
     await page.locator('[data-editor-maximize="on"]').click();
     await suggestion.getByRole('button').waitFor();
+
+    await send('진행 중에 추가할 작업');
+    await send('Enter로 바로 전달');
+    await page.locator('[data-steering-prompt]').getByText('Enter로 바로 전달').waitFor();
+    assert.equal(readLog().filter(r => r.type === 'steer').length, 0);
+    fs.writeFileSync(log + '.start', '');
+    const first = await waitForLog('steer', 'Enter로 바로 전달');
+    assert.equal(first.threadId, 'fixture-thread');
+    assert.equal(first.expectedTurnId, readLog().find(r => r.text === '진행 중에 추가할 작업').id);
+    await input.fill('버튼으로 바로 전달');
+    assert.equal(await page.locator('[data-queue-add]').count(), 0);
+    await page.locator('[data-send-now]').click();
+    const second = await waitForLog('steer', '버튼으로 바로 전달');
+    assert.equal(second.expectedTurnId, first.expectedTurnId);
+    await page.locator('[data-steering-prompt]').waitFor({ state: 'detached' });
+    const running = await page.evaluate(() => window.sudal.chat.snapshot('tab-a'));
+    assert.equal(running.status, 'running');
+    assert.deepEqual(running.pendingPrompts, []);
+    await page.getByText('버튼으로 바로 전달', { exact: true }).waitFor();
+    await send('종료 직전 요청');
+    await waitForLog('steer', '종료 직전 요청');
+    await waitForLog('completed', '종료 직전 요청');
+    await page.getByText('종료 직전 요청', { exact: true }).waitFor();
+    const users = await page.evaluate(async () => (await window.sudal.chat.events('tab-a')).filter(e => e.type === 'user_message').map(e => e.text));
+    assert.deepEqual(users.slice(-4), ['진행 중에 추가할 작업', 'Enter로 바로 전달', '버튼으로 바로 전달', '종료 직전 요청']);
+    assert.deepEqual(readLog().filter(r => r.type === 'steer').map(r => r.user), users.slice(-3));
+    assert.deepEqual(readLog().filter(r => r.type === 'userTurn').slice(-2).map(r => r.text), ['진행 중에 추가할 작업', '종료 직전 요청']);
+
+    fs.unlinkSync(log + '.start');
+    await send('진행 중에 추가할 작업');
+    await page.evaluate(() => window.sudal.chat.send('tab-a', { text: '예약된 지시' }));
+    await page.locator('[data-pending-item]').getByText('예약된 지시').waitFor();
+    assert.equal(await page.locator('[data-pending-steer]').count(), 0, 'wait for a turn ID before allowing manual steering');
+    fs.writeFileSync(log + '.start', '');
+    await page.locator('[data-pending-steer]').waitFor();
+    await page.locator('[data-pending-remove]').click();
+    await page.locator('[data-pending-item]').waitFor({ state: 'detached' });
+    await send('수신 확인 누락');
+    await page.getByText('요청 반영 완료', { exact: true }).waitFor();
+    await page.locator('[data-pending-hold="unconfirmed"]').waitFor({ timeout: 22000 });
+    assert.equal(readLog().filter(r => r.type === 'userTurn' && r.text === '수신 확인 누락').length, 0);
+    await page.locator('[data-pending-remove]').click();
+    await page.locator('[data-pending-queue]').waitFor({ state: 'detached' });
+    assert.equal(readLog().filter(r => r.type === 'steer' && r.user === '수신 확인 누락').length, 1);
     assert.deepEqual(errors, []);
-    console.log(JSON.stringify({ passed: true, optIn: true, noHistoryGeneration: true, latestExchangeOnly: true, tabInsertsWithoutSending: true, clickInsertsWithoutSending: true, typingPreserved: true, tabIsolation: true, customRouteSkipped: true, hiddenComposerSkipped: true, completionNotification: true }));
+    console.log(JSON.stringify({ passed: true, optIn: true, noHistoryGeneration: true, latestExchangeOnly: true, tabInsertsWithoutSending: true, clickInsertsWithoutSending: true, typingPreserved: true, tabIsolation: true, customRouteSkipped: true, hiddenComposerSkipped: true, completionNotification: true, immediateFollowUps: true, lateSteerFallback: true, manualSteerReadiness: true, noTimeoutResend: true }));
   } finally {
     await app?.close();
     const target = path.resolve(profile);

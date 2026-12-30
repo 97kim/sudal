@@ -128,8 +128,16 @@ removing a workspace deletes the snippets of that scope. The pure logic is in `s
 
 ## Prompt queue
 
-Even while a turn is running, write your next instruction in the input box and press Enter (or the "Queue" button) to put it in the queue; when this turn **ends normally**, they're sent
-automatically from the top (`SessionManager.promptQueue`). A "N requests to send next" list appears above the input box, where you can click an item to edit it or × to delete it.
+While Codex is responding, press **Enter** or click Send to pass a follow-up directly to the current task.
+If the task is still starting, Sudal sends follow-ups in order once Codex is ready. If an earlier follow-up is still queued, new ones join it in order.
+
+Claude, Antigravity, and Codex tasks that can't accept live input, such as reviews and compaction, use the queue.
+If Codex rejects a follow-up because the task has just ended, Sudal also keeps it in the queue.
+Queued requests run in order after the previous task finishes successfully (`SessionManager.promptQueue`).
+If Codex doesn't confirm receipt, automatic sending pauses at that request.
+Changing the working folder or switching away from Codex puts all requests already queued in that tab on hold, including scheduled requests.
+Remove it with × if it already ran. To resend it, check the folder and provider, then click "Send now".
+Click an item above the input box to edit it or × to delete it.
 If a turn ends with an error, the queue stays as it is and stops (no automatic sending), and "Stop" also clears the queue and any scheduled limit retry. Instructions sent
 while waiting for a limit retry go behind the queue and only go out after the retry succeeds. In terminal mode the queue doesn't run and resumes when you come back. The queue holds up to 20.
 The queue is saved to `userData/threads/<tabId>.queue.json` on every change (images store only the saved file path instead of base64, and are re-read on restore).

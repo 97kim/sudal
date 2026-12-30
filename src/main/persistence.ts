@@ -10,7 +10,7 @@ import { HISTORY_PREVIEW_MIN_FILE_BYTES, readHistoryPreview } from "./history-pr
 import path from "node:path";
 import type { ChatEvent } from "@shared/chat-events";
 import type { AgentIndexSnapshot } from './session-agent-index';
-import type { ProviderRateLimitDto } from "@shared/ipc";
+import type { PendingPromptDto, ProviderRateLimitDto } from "@shared/ipc";
 import { emptyModel, type WorkspaceModel } from "@shared/workspace-model";
 import { mt } from "./i18n";
 import { CHAT_IMAGE_MAX_TOTAL_BYTES, CHAT_IMAGE_MAX_COUNT, discardChatImageFiles, isChatImageMime, toHistoryImages, type StoredChatImage } from "./chat-attachments";
@@ -24,6 +24,9 @@ export interface PersistedPrompt {
   text: string;
   images: StoredChatImage[];
   userEvent: ChatEvent;
+  /** Codex 입력창에서 보낸 지시끼리는 턴이 바뀌어도 순서를 지킨다. */
+  codexFollowUp?: boolean;
+  hold?: PendingPromptDto["hold"];
 }
 
 const FLUSH_DELAY_MS = 40;
@@ -467,7 +470,11 @@ export class Store {
               ? { ...it.userEvent, images: images.length && images.every(image => image.base64) ? toHistoryImages(tabId, images) : undefined }
               : it.userEvent;
           if (userEvent.type === "user_message" && userEvent.images === undefined) delete (userEvent as { images?: unknown }).images;
-          return { id: it.id.slice(0, 64), text: it.text.slice(0, 20_000), userEvent, images };
+          return {
+            id: it.id.slice(0, 64), text: it.text.slice(0, 20_000), userEvent, images,
+            ...(it.codexFollowUp === true ? { codexFollowUp: true } : {}),
+            ...(it.hold === "unconfirmed" || it.hold === "contextChanged" ? { hold: it.hold } : {}),
+          };
         });
     } catch (e) {
       console.error(`[store] prompt queue 손상 (${tabId}):`, e);

@@ -46,6 +46,8 @@ export interface CodexTurnRequest {
   effort?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent";
   codexMode?: CodexMode;
   nativeAction?: "compact" | "review";
+  /** turn/start 응답이나 turn/started 알림으로 턴 ID를 받은 시점. exec에서는 끼워 넣을 수 없다. */
+  onSteerReady?(available: boolean): void;
   onGoalChanged?(goal: CodexGoal | null): void;
   requestAmbientPermission?(req: PermissionRequestEvent): Promise<PermissionAnswer>;
   abort: AbortController;
@@ -94,6 +96,12 @@ interface TurnCtx {
   resolve(): void;
   reject(e: unknown): void;
   permissionSeq: number;
+}
+
+function setTurnId(turn: TurnCtx, id?: string) {
+  if (!id || turn.turnId) return;
+  turn.turnId = id;
+  if (!turn.ambient && !turn.req.nativeAction) turn.req.onSteerReady?.(true);
 }
 
 interface LiveCodex {
@@ -308,13 +316,14 @@ function handleNotification(s: LiveCodex, method: string, params: Record<string,
   }
   // /goal은 서버가 직접 턴을 시작하고 이어 간다. 일반 전송과 같은 승인·표시 경로를 쓴다.
   if (!s.turn && method === "turn/started" && params.threadId === s.threadId && s.ambientRequest) {
-    const req = s.ambientRequest;
+    // 목표가 이어질 때마다 새 취소 신호를 쓴다. 앞선 작업의 중단이 다음 턴에 전파되지 않게 한다.
+    const req = { ...s.ambientRequest, abort: new AbortController() };
     s.turn = { req, ambient: true, turnId: null, ctx: { model: s.model ?? undefined, startedAt: Date.now(), lastUsage: null, codexAgents: s.codexAgents }, permissionSeq: 0,
       resolve() {}, reject(error) { req.onEvent({ type: "error", ts: Date.now(), fatal: true, message: String(error) }); req.onEvent({ type: "status", ts: Date.now(), status: "error" }); } };
     req.onEvent({ type: "status", ts: Date.now(), status: "running" });
   }
   const t = s.turn;
-  if (t && method === "turn/started" && params.threadId === s.threadId) t.turnId = (params.turn as { id?: string } | undefined)?.id ?? t.turnId;
+  if (t && method === "turn/started" && params.threadId === s.threadId) setTurnId(t, (params.turn as { id?: string } | undefined)?.id);
   if (method === "thread/started") {
     const th = params.thread as { id?: string; parentThreadId?: string | null; source?: { subAgent?: unknown } } | undefined;
     // 하위 스레드 시작 알림으로 부모 세션 id를 바꾸면 이후 부모 이벤트가 모두 걸러진다.
@@ -622,7 +631,7 @@ export async function runCodexTurn(runtime: CodexRuntime, req: CodexTurnRequest)
   }
   // 글 속 `$스킬`·`$앱` 은 Codex CLI 처럼 skill·mention 항목으로도 붙인다 — 글만 보내면 확실히 불리지 않는다.
   // 턴을 준비하기 전에 찾고(유휴 종료는 위에서 멈췄다), 찾는 사이 중단했으면 시작하지 않고 유휴 종료를 다시 건다.
-  const mentions = /\$[A-Za-z0-9_:-]/.test(req.prompt) ? findCodexMentions(req.prompt, await mentionsForTurn(s.server, req.cwd)) : [];
+  const input = await codexUserInput(s, req.prompt, req.images);
   if (req.abort.signal.aborted) {
     if (live.get(s.key) === s && !s.dead) armIdle(s);
     throw new MsgError("session.msg.interrupted");
@@ -663,11 +672,6 @@ export async function runCodexTurn(runtime: CodexRuntime, req: CodexTurnRequest)
       sandboxPolicy: map.sandboxPolicy,
       collaborationMode: codexCollaborationMode(req.codexMode ?? "default", req.model || s.model, req.effort),
     });
-    const input: Record<string, unknown>[] = [
-      ...req.images.map((i) => ({ type: "localImage", path: i.filePath })),
-      { type: "text", text: req.prompt },
-      ...mentions.map((m) => ({ type: m.kind === "skill" ? "skill" : "mention", name: m.name, path: m.path })),
-    ];
     const r = await s.server.request<{ turn?: { id?: string } }>(req.nativeAction === "compact" ? "thread/compact/start" : req.nativeAction === "review" ? "review/start" : "turn/start", req.nativeAction ? {
       threadId: s.threadId,
       ...(req.nativeAction === "review" ? { delivery: "inline", target: req.prompt ? { type: "custom", instructions: req.prompt } : { type: "uncommittedChanges" } } : {}),
@@ -682,7 +686,7 @@ export async function runCodexTurn(runtime: CodexRuntime, req: CodexTurnRequest)
       approvalsReviewer: map.approvalsReviewer,
       sandboxPolicy: map.sandboxPolicy,
     });
-    turn.turnId = r.turn?.id ?? turn.turnId;
+    if (s.turn === turn) setTurnId(turn, r.turn?.id);
     if (req.abort.signal.aborted) onAbort();
     await done;
   } catch (error) {
@@ -700,6 +704,8 @@ export function hasAmbientCodexTurn(key: string): boolean { return live.get(key)
 export function interruptCodexSession(key: string): void {
   const s = live.get(key);
   if (!s) return;
+  // 스킬·앱 목록을 기다리는 사이 중단됐으면 뒤늦게 turn/steer 를 보내지 않는다.
+  if (s.turn?.ambient) s.turn.req.abort.abort();
   if (s.goal?.status === "active") void s.server.request("thread/goal/set", { threadId: s.threadId, origin: "user", status: "paused" }, 10_000).catch(() => {});
   if (s.turn?.turnId) void s.server.request("turn/interrupt", { threadId: s.threadId, turnId: s.turn.turnId }, 10_000).catch(() => {});
   const turn = s.turn;
@@ -763,6 +769,16 @@ async function codexMentions(server: CodexAppServer, cwd: string): Promise<Codex
   // 이 턴용 app-server 가 앱까지 못 받았으면 입력창 쪽이 받은 더 긴 목록을 덮지 않는다
   if (apps || !mentionCache.get(cwd)?.complete) mentionCache.set(cwd, { at: Date.now(), list, complete: apps !== null });
   return list;
+}
+
+/** 새 턴과 추가 입력에서 첨부 이미지와 스킬·앱을 똑같이 전달한다. */
+async function codexUserInput(s: LiveCodex, text: string, images: { filePath: string }[]) {
+  const mentions = /\$[A-Za-z0-9_:-]/.test(text) ? findCodexMentions(text, await mentionsForTurn(s.server, s.cwd)) : [];
+  return [
+    ...images.map(i => ({ type: "localImage", path: i.filePath })),
+    { type: "text", text },
+    ...mentions.map(m => ({ type: m.kind === "skill" ? "skill" : "mention", name: m.name, path: m.path })),
+  ];
 }
 
 /**
@@ -893,12 +909,14 @@ export async function steerCodexTurn(sessionKey: string, text: string, images: {
   const s = live.get(sessionKey);
   const t = s?.turn;
   if (!s || s.dead || !t?.turnId || !s.threadId) throw new Error(mt("session.error.codexNothingToSteer"));
-  const input: Record<string, unknown>[] = [...images.map((i) => ({ type: "localImage", path: i.filePath })), { type: "text", text }];
+  const input = await codexUserInput(s, text, images);
+  if (s.turn !== t || s.dead || t.req.abort.signal.aborted) throw new Error(mt("session.error.codexNothingToSteer"));
   await s.server.request("turn/steer", { threadId: s.threadId, input, expectedTurnId: t.turnId }, 15_000);
 }
 
 /** 폴백: SDK exec 경로. 한 턴 = runStreamed 한 번, thread.started 의 id 로 다음 턴 resumeThread. */
 export async function runCodexTurnExec(runtime: CodexRuntime, req: CodexTurnRequest): Promise<void> {
+  req.onSteerReady?.(false);
   // SDK 는 실행 파일을 shell 없이 띄운다 — Windows 의 codex.cmd 가 .exe 를 가리키면 그것을 준다.
   // node <js> 나 cmd.exe 를 거쳐야 하는 경우는 SDK 로 띄울 수 없다(.cmd 를 넘기면 EINVAL) — 무엇을 하면 되는지 알려 준다.
   const spec = launchSpec(runtime.codexPath, []);

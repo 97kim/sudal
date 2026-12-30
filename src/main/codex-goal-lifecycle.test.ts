@@ -5,6 +5,7 @@ import { chmod, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { SessionManager } from "./session-manager";
+import { AppServerError } from "./codex-app-server";
 import { Store } from "./persistence";
 import { contextUsage, replaySession } from "@shared/session-state";
 
@@ -16,7 +17,7 @@ async function until(predicate: () => boolean) {
 }
 
 /** 실제 App Server의 자동 턴·알림 순서를 재현한다. 모델이나 사용자 계정을 호출하지 않는다. */
-async function fixture(options: { warmReadMode?: "stale" | "exit" | "release" | "paused"; initializeDelay?: number; persist?: boolean; goalNotifications?: boolean; rejectRepeatedGoal?: boolean; goalReplyDelay?: number } = {}) {
+async function fixture(options: { warmReadMode?: "stale" | "exit" | "release" | "paused"; initializeDelay?: number; persist?: boolean; goalNotifications?: boolean; rejectRepeatedGoal?: boolean; goalReplyDelay?: number; steerCodex?: () => Promise<void> } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "sudal-codex-goals-"));
   const log = join(dir, "requests.jsonl");
   writeFileSync(log, "");
@@ -27,6 +28,7 @@ const fixtureOptions = ${JSON.stringify(options)};
 const send = value => process.stdout.write(JSON.stringify(value)+'\\n');
 const record = value => fs.appendFileSync(${JSON.stringify(log)},JSON.stringify(value)+'\\n');
 let goal = null, policy = {}, goalSetCalls = 0;
+const skillReplies = [];
 const started = id => { record({started:id,policy}); send({method:'turn/started',params:{threadId:'parent',turn:{id}}}); };
 const completed = id => send({method:'turn/completed',params:{threadId:'parent',turn:{id,status:'completed'}}});
 const finishGoal = () => { goal.status='complete'; if(fixtureOptions.goalNotifications !== false) send({method:'thread/goal/updated',params:{threadId:'parent',goal}}); };
@@ -83,6 +85,19 @@ require('node:readline').createInterface({input:process.stdin}).on('close',()=>p
     }
     return reply({goal});
   }
+  if(m.method === 'turn/steer' && goal?.objective === 'steer-next' && m.params.expectedTurnId === 'goal-1') {
+    completed('goal-1'); started('goal-2');
+    return send({id:m.id,error:{message:'previous turn ended'}});
+  }
+  if(m.method === 'skills/list' && goal?.objective === 'cancel-steer') {
+    skillReplies.push(reply);
+    return;
+  }
+  if(m.method === 'turn/interrupt' && skillReplies.length) {
+    reply({});
+    for(const respond of skillReplies.splice(0)) respond({data:[]});
+    return setTimeout(()=>completed('goal-1'),100);
+  }
   if(m.method === 'turn/start') {
     reply({turn:{id:'user-turn'}}); started('user-turn');
     send({method:'thread/tokenUsage/updated',params:{threadId:'parent',tokenUsage:{last:{inputTokens:100,outputTokens:10,cachedInputTokens:0}}}});
@@ -105,7 +120,7 @@ require('node:readline').createInterface({input:process.stdin}).on('close',()=>p
   } else await chmod(script, 0o755);
   const snapshots: { tabId: string; status: string }[] = [];
   const store = options.persist ? new Store(dir) : undefined;
-  const manager = new SessionManager({ emit() {}, store, maxConcurrent: 1, onSnapshot(_tabId, snapshot) { snapshots.push(snapshot); },
+  const manager = new SessionManager({ emit() {}, store, steerCodex: options.steerCodex, maxConcurrent: 1, onSnapshot(_tabId, snapshot) { snapshots.push(snapshot); },
     resolveConfig: () => ({ provider: "codex", cwd: dir, policy: "full" }),
     codexRuntime: async () => { await wait(30); return { codexPath: executable, env: { ...process.env } as Record<string, string> }; },
     claudeRuntime: async () => { throw new Error("Claude must not be called"); },
@@ -119,7 +134,104 @@ require('node:readline').createInterface({input:process.stdin}).on('close',()=>p
     await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   };
   const send = (tab: string) => manager.send(tab, "queued prompt", [], { type: "user_message", id: tab, ts: Date.now(), text: "queued prompt" });
-  return { manager, logs, cleanup, send, snapshots, store };
+  const followUp = (text: string) => manager.send("a", text, [], { type: "user_message", id: text, ts: Date.now(), text }, { steerIfBusy: true });
+  return { manager, logs, cleanup, send, followUp, snapshots, store };
+}
+
+test("목표의 이전 턴이 추가 지시를 거절해도 이어진 턴은 직접 전송을 받는다", async () => {
+  const { manager, logs, cleanup, followUp } = await fixture();
+  try {
+    await manager.codexControl("a", "goal", "steer-next");
+    await until(() => manager.snapshot("a").canSteer);
+    await followUp("이전 턴");
+    await until(() => logs().some(r => r.started === "goal-2") && manager.snapshot("a").canSteerQueued);
+    const [first] = manager.snapshot("a").pendingPrompts;
+    assert.equal(first.text, "이전 턴");
+    assert.equal(manager.queueRemove("a", first.id).canSteer, true);
+    await followUp("새 턴");
+    await until(() => !manager.snapshot("a").pendingPrompts.length);
+    assert.deepEqual(logs().filter(r => r.method === "turn/steer").map(r => r.params.expectedTurnId), ["goal-1", "goal-2"]);
+  } finally { await cleanup(); }
+});
+
+test("목표 턴이 스킬 목록을 읽는 중에 사용자가 중단하면 추가 전송을 취소한다", async () => {
+  const { manager, logs, cleanup, followUp } = await fixture();
+  try {
+    await manager.codexControl("a", "goal", "cancel-steer");
+    await until(() => manager.snapshot("a").canSteer);
+    await followUp("$test-skill 확인해");
+    await until(() => logs().some(r => r.method === "skills/list"));
+    manager.abort("a");
+    await until(() => manager.events("a").some(e => e.type === "turn_result"));
+    assert.ok(!logs().some(r => r.method === "turn/steer"));
+    assert.deepEqual(manager.snapshot("a").pendingPrompts, []);
+  } finally { await cleanup(); }
+});
+
+/** 첫 턴이 끝나도 turn/steer 응답은 테스트에서 직접 결정한다. */
+async function pendingSteer() {
+  let reject!: (reason: Error) => void;
+  const result = await fixture({
+    persist: true,
+    steerCodex: () => new Promise<void>((_, fail) => { reject = fail; }),
+  });
+  const { manager, send, followUp } = result;
+  try {
+    await send("a");
+    await followUp("첫째");
+    await followUp("둘째");
+    await until(() => !manager.isBusy("a"));
+    assert.equal(manager.snapshot("a").pendingPrompts[0].sending, true);
+    return { ...result, reject };
+  } catch (e) { await result.cleanup(); throw e; }
+}
+
+test("종료와 겹친 추가 지시가 거절되면 다음 턴에서 입력한 지시까지 순서대로 보낸다", async () => {
+  const { manager, cleanup, logs, reject, followUp } = await pendingSteer();
+  try {
+    reject(new Error("turn ended"));
+    await until(() => manager.isBusy("a"));
+    await followUp("셋째");
+    await until(() => !manager.isBusy("a"));
+    assert.deepEqual(logs().filter(r => r.method === "turn/start").map(r => r.params.input[0].text),
+      ["queued prompt", "첫째", "둘째", "셋째"]);
+  } finally { await cleanup(); }
+});
+
+test("확인 응답이 없으면 탭을 다시 열어도 중복 실행하지 않고 사용자가 직접 보낼 수 있다", async () => {
+  const { manager, cleanup, logs, reject, send, store } = await pendingSteer();
+  try {
+    assert.equal(store!.loadPromptQueue("a")[0].hold, "unconfirmed");
+    reject(new AppServerError("no_response", "timeout", "turn/steer"));
+    await until(() => manager.snapshot("a").pendingPrompts[0]?.hold === "unconfirmed");
+    manager.release("a");
+    assert.equal(manager.snapshot("a").pendingPrompts[0].hold, "unconfirmed");
+    await send("a");
+    await until(() => !manager.isBusy("a"));
+    assert.equal(logs().filter(r => r.method === "turn/start").length, 2);
+    manager.queueSendNext("a");
+    await until(() => !manager.isBusy("a"));
+    assert.deepEqual(logs().filter(r => r.method === "turn/start").slice(2).map(r => r.params.input[0].text), ["첫째", "둘째"]);
+  } finally { await cleanup(); }
+});
+
+for (const change of ["cwd", "inheritCwd", "provider", "switchProvider"] as const) {
+  test(`전송 확인 전에 ${change} 변경 시 새 환경으로 지시를 자동 전달하지 않는다`, async () => {
+    const { manager, cleanup, reject, store } = await pendingSteer();
+    try {
+      if (change === "cwd") manager.configure("a", { cwd: tmpdir() });
+      if (change === "inheritCwd") manager.inheritCwd("a", tmpdir());
+      if (change === "provider") manager.configure("a", { provider: "claude" });
+      if (change === "switchProvider") manager.switchProvider("a", { provider: "claude", preserveContext: false });
+      reject(new AppServerError("exited", "closed"));
+      await wait(0);
+      const snapshot = manager.snapshot("a");
+      assert.equal(snapshot.status, "idle");
+      assert.deepEqual(snapshot.pendingPrompts.map(p => p.hold), ["contextChanged", "contextChanged"]);
+      assert.ok(store!.loadPromptQueue("a").every(p => p.hold === "contextChanged"));
+      assert.deepEqual(manager.events("a").flatMap(e => e.type === "user_message" ? [e.text] : []), ["queued prompt"]);
+    } finally { await cleanup(); }
+  });
 }
 
 for (const goalNotifications of [true, false]) {
