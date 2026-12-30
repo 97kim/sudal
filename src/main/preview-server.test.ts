@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, promises as fs, renameSync, writeFileSync, rmSync, symlinkSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { isWithin } from "./path-within";
 import { PreviewServer } from "./preview-server";
 
 // Match fs.promises.realpath in the server, including expanded Windows 8.3 names.
@@ -207,6 +208,9 @@ test("initial Codex preview approval rejects a file or directory that changes be
     });
     const changeSharedAncestor = t.mock.method(fs, "lstat", async (name: string, options: { bigint: true }) => {
       const stat = await lstat(name, options);
+      // Other tests create and remove siblings in the shared temp directory.
+      // Freeze only timestamps above this fixture so the change below is the sole retry trigger.
+      if (name !== root && isWithin(name, root)) stat.ctimeNs = 0n;
       if (name === root && opens === 1 && !marked) {
         marked = true;
         stat.ctimeNs += 1n;
@@ -217,6 +221,7 @@ test("initial Codex preview approval rejects a file or directory that changes be
     observeRetry.mock.restore();
     changeSharedAncestor.mock.restore();
     assert.ok(stable);
+    assert.ok(marked, "the shared ancestor changed after the first open");
     assert.equal(opens, 2, "a shared ancestor change requires a new verification");
     assert.equal((await get(stable)).body, "<h1>replacement</h1>");
   } finally {
