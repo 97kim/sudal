@@ -4,8 +4,6 @@ import { checkRunId, isRunnerAcquisitionFailure, retryMacRelease } from './retry
 
 const repository = '97kim/sudal';
 const root = 'repos/' + repository;
-const path = root + '/actions/runs/52352013156';
-const workflowPath = root + '/actions/workflows/400551413/runs?per_page=100';
 const annotation = { annotation_level: 'failure', message: 'The job was not acquired by Runner of type hosted even after multiple attempts' };
 const notice = { annotation_level: 'notice', message: 'Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times.' };
 const initial = {
@@ -22,13 +20,34 @@ const mac = {
 const win = { name: 'build (win)', status: 'completed', conclusion: 'success' };
 const runEvent = { action: 'completed', workflow_run: initial };
 
-function fixture({ successfulAt = 2, jobPatch = {}, annotations = [annotation, notice],
-  otherJobs = [win], retryJobs = otherJobs, event = runEvent, newer = false, manual = false, postError = false } = {}) {
+// #67에서 두 워크플로의 Windows 작업은 통과하고 macOS 러너만 미할당된 첫 시도.
+const pullBuild = {
+  ...initial, id: 52753637056, run_number: 79, event: 'pull_request', pull_requests: [{ number: 67 }],
+  head_branch: 'feat/live-chat-input', head_sha: '90a1a62c33a773ad6dd18598c8e77ec019859c89',
+};
+const pullTest = {
+  ...pullBuild, id: 52753637067, run_number: 247, name: 'test', path: '.github/workflows/test.yml', workflow_id: 379266559,
+};
+const pull = {
+  state: 'open', base: { repo: { full_name: repository } },
+  head: { repo: { full_name: repository }, ref: pullBuild.head_branch, sha: pullBuild.head_sha },
+};
+const testWin = { ...win, name: 'test (windows-latest)' };
+const testMac = { ...mac, name: 'test (macos-latest)', id: 163276541006, labels: ['macos-latest'] };
+const buildMac = { ...mac, id: 163276704810, labels: ['macos-26'] };
+
+function fixture({ successfulAt = 2, job = mac, jobPatch = {}, annotations = [annotation, notice],
+  otherJobs = [win], retryJobs = otherJobs, event = runEvent, pr = pull, otherRuns = [],
+  newer = false, manual = false, postError = false } = {}) {
+  const source = event.workflow_run;
+  const path = root + '/actions/runs/' + source.id;
+  const workflowPath = root + '/actions/workflows/' + source.workflow_id + '/runs?' +
+    (source.event === 'pull_request' ? 'event=pull_request&branch=feat%2Flive-chat-input&' : '') + 'per_page=100';
   let attempt = 1;
   let time = 0;
   const calls = [];
   const messages = [];
-  const run = () => ({ ...initial, run_attempt: attempt, conclusion: attempt >= successfulAt ? 'success' : 'failure' });
+  const run = () => ({ ...source, run_attempt: attempt, conclusion: attempt >= successfulAt ? 'success' : 'failure' });
   const deps = {
     now: () => time,
     sleep: async ms => { time += ms; },
@@ -36,17 +55,20 @@ function fixture({ successfulAt = 2, jobPatch = {}, annotations = [annotation, n
     request: async (target, method = 'GET') => {
       calls.push({ target, method });
       if (target === path) return run();
+      if (target === root + '/pulls/67') return pr;
       if (target === workflowPath) {
         if (manual) attempt++;
-        return { workflow_runs: [run(), ...(newer ? [{ ...run(), id: 9, run_number: 77 }] : [])] };
+        return { workflow_runs: [run(), ...otherRuns, ...(newer ? [{ ...run(), id: 9, run_number: source.run_number + 1 }] : [])] };
       }
       if (target.startsWith(path + '/attempts/')) {
-        const jobs = [{ ...mac, id: mac.id + attempt - 1, ...jobPatch }, ...(attempt === 1 ? otherJobs : retryJobs)];
+        const id = job.id + attempt - 1;
+        const jobs = [{ ...job, id, check_run_url: 'https://api.github.com/' + root + '/check-runs/' + id, ...jobPatch },
+          ...(attempt === 1 ? otherJobs : retryJobs)];
         return { total_count: jobs.length, jobs };
       }
       if (target.includes('/annotations?')) return annotations;
       if (method === 'POST') {
-        assert.equal(target, root + '/actions/jobs/' + (mac.id + attempt - 1) + '/rerun');
+        assert.equal(target, root + '/actions/jobs/' + (job.id + attempt - 1) + '/rerun');
         if (postError) throw new Error('POST response unavailable');
         attempt++;
         return;
@@ -79,6 +101,74 @@ test('macOS 잡 ID만 POST하고 해당 run의 성공을 확인한다', async ()
   assert.deepEqual(f.calls.filter(c => c.method === 'POST'), [
     { target: root + '/actions/jobs/' + mac.id + '/rerun', method: 'POST' },
   ]);
+});
+
+for (const [source, job, windows] of [[pullTest, testMac, testWin], [pullBuild, buildMac, win]]) {
+  const config = { event: { action: 'completed', workflow_run: source }, job, otherJobs: [windows] };
+  test(`PR #67 ${source.name}에서 해당 macOS 작업만 재시도하고 다른 PR은 무시한다`, async () => {
+    const unrelated = { ...source, id: 99, run_number: 999, status: 'in_progress', pull_requests: [{ number: 68 }] };
+    const f = fixture({ ...config, successfulAt: 3, retryJobs: [], otherRuns: [unrelated] });
+    assert.equal((await f.run()).retries, 2);
+    assert.deepEqual(f.calls.filter(c => c.method === 'POST').map(c => c.target),
+      [root + '/actions/jobs/' + job.id + '/rerun', root + '/actions/jobs/' + (job.id + 1) + '/rerun']);
+    assert.equal(f.calls.filter(c => c.target === root + '/pulls/67').length, 2);
+  });
+
+  test(`PR ${source.name}의 Windows 성공과 macOS 할당 실패가 모두 확인돼야 한다`, async () => {
+    for (const opts of [
+      { otherJobs: [] }, { otherJobs: [{ ...windows, conclusion: 'failure' }] },
+      { otherJobs: [windows === win ? testWin : win] }, { job: job === testMac ? buildMac : testMac },
+      { jobPatch: { labels: ['ubuntu-24.04'] } }, { jobPatch: { labels: [] } },
+      { jobPatch: { runner_id: 42, steps: [{ name: 'Run yarn test' }] } },
+      { annotations: [notice] }, { annotations: [{ ...annotation, message: 'The operation was canceled.' }] },
+    ]) {
+      const f = fixture({ ...config, ...opts });
+      assert.equal((await f.run()).retries, 0);
+      assert.ok(!f.calls.some(c => c.method === 'POST'));
+    }
+  });
+}
+
+test('닫힌 PR, 변경된 커밋·브랜치, 다른 저장소, 새 실행 또는 수동 재시도는 이전 작업을 재실행하지 않는다', async () => {
+  for (const opts of [
+    { pr: { ...pull, state: 'closed' } }, { pr: { ...pull, head: { ...pull.head, sha: 'f'.repeat(40) } } },
+    { pr: { ...pull, head: { ...pull.head, ref: 'other' } } },
+    { pr: { ...pull, head: { ...pull.head, repo: { full_name: 'someone/fork' } } } },
+    { newer: true }, { manual: true },
+  ]) {
+    const f = fixture({ event: { ...runEvent, workflow_run: pullBuild }, job: buildMac, ...opts });
+    assert.equal((await f.run()).retries, 0);
+    assert.ok(!f.calls.some(c => c.method === 'POST'));
+  }
+});
+
+test('재시도 직전 PR 연결이 달라진 실행은 중단한다', async () => {
+  const f = fixture({ event: { ...runEvent, workflow_run: pullBuild }, job: buildMac });
+  const request = f.deps.request;
+  let reads = 0;
+  f.deps.request = async (target, method) => {
+    const result = await request(target, method);
+    if (target === root + '/actions/runs/' + pullBuild.id && ++reads === 2) {
+      return { ...result, pull_requests: [{ number: 68 }] };
+    }
+    return result;
+  };
+  assert.equal((await f.run()).retries, 0);
+  assert.equal(reads, 2);
+  assert.ok(!f.calls.some(c => c.method === 'POST'));
+});
+
+test('포크·불명확한 PR·다른 워크플로·main test는 조회도 하지 않는다', async () => {
+  for (const patch of [
+    { head_repository: { full_name: 'someone/fork' } }, { pull_requests: [] },
+    { pull_requests: [{ number: 67 }, { number: 68 }] }, { pull_requests: [{ number: '67' }] },
+    { name: 'release' }, { path: '.github/workflows/other.yml' }, { event: 'pull_request_target' },
+    { head_branch: 'main', event: 'push' }, { head_branch: 'main', event: 'workflow_dispatch' },
+  ]) {
+    const f = fixture({ event: { ...runEvent, workflow_run: { ...pullTest, ...patch } } });
+    assert.equal((await f.run()).retries, 0);
+    assert.deepEqual(f.calls, []);
+  }
 });
 
 test('매번 최신 시도의 다른 macOS 잡 ID로 최대 5회만 재실행한다', async () => {
@@ -174,7 +264,7 @@ test('재실행이 시작되지 않거나 완료되지 않으면 제한 시간 �
   const request = f.deps.request;
   f.deps.request = async (target, method) => {
     const result = await request(target, method);
-    if (target === path && result.run_attempt > 1) return { ...result, status: 'in_progress', conclusion: null };
+    if (target === root + '/actions/runs/' + initial.id && result.run_attempt > 1) return { ...result, status: 'in_progress', conclusion: null };
     return result;
   };
   await assert.rejects(f.run(), /시간 초과/);
@@ -187,7 +277,7 @@ test('재실행 POST 후 GitHub 상태 반영 지연/실행 중 상태를 기다
   let reads = 0;
   f.deps.request = async (target, method) => {
     const result = await request(target, method);
-    if (target === path && result.run_attempt === 2) {
+    if (target === root + '/actions/runs/' + initial.id && result.run_attempt === 2) {
       reads++;
       if (reads === 1) return { ...initial };
       if (reads === 2) return { ...result, status: 'in_progress', conclusion: null };
