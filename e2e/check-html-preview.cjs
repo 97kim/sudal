@@ -190,6 +190,110 @@ async function checkDraftConflicts({ project, page, active, code, open }) {
   }
 }
 
+// Generate the clip locally without a camera, an external codec tool, or a checked-in binary.
+async function checkVideoPreview({ project, page, app, active, open }) {
+  const bytes = await page.evaluate(async () => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 320;
+    canvas.height = 180;
+    const ctx = canvas.getContext('2d');
+    const stream = canvas.captureStream(20);
+    try {
+      const recorder = new MediaRecorder(stream, { mimeType: 'video/mp4;codecs=avc1.42E01E' });
+      const clip = new Promise((resolve, reject) => {
+        recorder.ondataavailable = e => resolve(e.data);
+        recorder.onerror = e => reject(e.error);
+      });
+      recorder.start();
+      for (let i = 0; i < 24; i++) {
+        ctx.fillStyle = i % 2 ? '#649' : '#097';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        await new Promise(resolve => setTimeout(resolve, 60));
+      }
+      recorder.stop();
+      return Array.from(new Uint8Array(await (await clip).arrayBuffer()));
+    } finally { stream.getTracks().forEach(track => track.stop()); }
+  });
+  const file = path.join(project, '한 글 #1.MP4');
+  const movie = Buffer.from(bytes);
+  fs.writeFileSync(file, movie);
+  const relativeSize = await page.evaluate(async ({ cwd, name }) => {
+    const source = await window.sudal.files.previewVideo(cwd, name);
+    if (!source?.url) return null;
+    window.sudal.files.releaseVideoPreview(source.url);
+    return source.size;
+  }, { cwd: project, name: path.basename(file) });
+  assert.equal(relativeSize, movie.length);
+  const video = active.locator('[data-video-preview]');
+  const ready = () => page.waitForFunction(() => {
+    const v = document.querySelector('[data-video-preview]');
+    return v?.readyState >= 2 && !v.seeking && v.videoWidth === 320 && v.videoHeight === 180;
+  });
+  await app.evaluate(({ ipcMain }) => {
+    ipcMain.on('file:release-video-preview', (_, url) => globalThis.released.push(url));
+  });
+  await open(file);
+  await ready();
+  assert.equal(await active.locator('[data-save-button], [data-code-editor]').count(), 0);
+  const first = await video.elementHandle();
+  const url = await first.evaluate(async v => {
+    if (!v.controls || !v.paused || !v.seekable.length) throw Error('expected paused, seekable video with controls');
+    v.currentTime = 0.25;
+    v.muted = true;
+    await v.play();
+    return v.src;
+  });
+  await page.waitForFunction(v => !v.paused && v.currentTime > 0.35, first);
+  const broken = path.join(project, 'broken.webm');
+  fs.writeFileSync(broken, 'not a video');
+  await open(broken);
+  const error = active.locator('[data-video-error]');
+  await error.waitFor();
+  assert.ok(await first.evaluate(v => v.paused && !v.hasAttribute('src')));
+  assert.ok(await app.evaluate((_, url) => globalThis.released.includes(url), url));
+  await open(file);
+  await ready();
+  assert.ok(await video.evaluate(v => v.paused && v.currentTime >= 0.35 && v.muted));
+  assert.notEqual(await video.getAttribute('src'), url);
+  await open(broken);
+  await error.waitFor();
+  fs.unlinkSync(broken);
+  await error.locator('button').click();
+  await active.getByText('파일이 없습니다.', { exact: true }).waitFor();
+  assert.ok(fs.readFileSync(file).equals(movie));
+
+  // Replace the hidden video with a valid, larger MP4 (a trailing free-space box).
+  const pad = Buffer.alloc(3 * 1024 * 1024);
+  pad.writeUInt32BE(pad.length, 0);
+  pad.write('free', 4);
+  const replacement = path.join(project, 'replacement.mp4');
+  fs.writeFileSync(replacement, Buffer.concat([movie, pad]));
+  fs.renameSync(replacement, file);
+  await open(file);
+  await ready();
+  assert.ok(await video.evaluate(v => v.paused && v.currentTime === 0));
+  const size = active.getByText('3.0 MB', { exact: true });
+  await size.waitFor();
+
+  // A delayed decoder error must also clear stale metadata in the active tab.
+  await video.evaluate(v => v.dispatchEvent(new Event('error')));
+  await error.waitFor();
+  assert.equal(await size.count(), 0);
+  await error.locator('button').click();
+  await ready();
+  await size.waitFor();
+
+  await open(broken);
+  await error.waitFor();
+  fs.unlinkSync(file);
+  await open(file);
+  await active.getByText('파일이 없습니다.', { exact: true }).waitFor();
+  fs.writeFileSync(file, movie);
+  await error.locator('button').click();
+  await ready();
+  assert.equal(await error.count(), 0);
+}
+
 // SVGs use the ordinary image viewer, with an independent zoom for each file.
 async function checkImageZoom(page, active) {
   const viewer = active.locator('[data-image-preview]');
@@ -520,10 +624,11 @@ async function checkImageZoom(page, active) {
     await preview.waitFor({ state: 'detached' });
     assert.ok(await app.evaluate((_, url) => globalThis.released.includes(url), closingUrl));
     const fixture = { project, profile, page, app, active, preview, code, open, read };
+    await checkVideoPreview(fixture);
     await checkLargeHtml(fixture);
     await checkDraftConflicts(fixture);
     await checkDraftRecovery(fixture);
-    console.log('HTML/XHTML preview, size limits, isolation, draft, reveal, undo, recovery, browser tab, Markdown and image zoom: passed');
+    console.log('HTML/XHTML preview, size limits, isolation, draft, reveal, undo, recovery, browser tab, Markdown, video playback and image zoom: passed');
   } finally {
     await app?.close();
     fs.rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });

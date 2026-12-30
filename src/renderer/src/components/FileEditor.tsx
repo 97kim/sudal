@@ -9,6 +9,7 @@ import { CodeEditor } from "./CodeEditor";
 import { buildDiff } from "./FileViewer";
 import { Icon } from "./Icon";
 import { ImagePreview } from "./ImagePreview";
+import { VideoPreview } from "./VideoPreview";
 import { fileUri, getLspClient, lspTarget, onLspClientLost } from "../lsp-client";
 import { getEditorDraft, setEditorDraft } from "../editor-tabs";
 import { Markdown } from "./Markdown";
@@ -44,6 +45,7 @@ export function FileEditor({
 }) {
   const { t } = useTranslation();
   const [file, setFile] = useState<FileViewDto | null>(null);
+  const [videoSize, setVideoSize] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [text, setText] = useState("");
   /** 지금 에디터에 있는 본문. 저장이 끝났을 때 "그 사이 더 쳤는지" 를 이걸로 본다(state 는 저장 시작 때 값에 묶여 있다). */
@@ -196,7 +198,7 @@ export function FileEditor({
         setSaveMsg({ ok: true });
         setTimeout(() => setSaveMsg(null), 1500);
         // 에디터는 그대로 두고(커서·undo 유지) 메타만 갱신: mtime·크기·저장한 내용. HEAD 는 저장으로 바뀌지 않는다.
-        setFile((f) => (f ? { ...f, content: saved, mtimeMs: r.mtimeMs, size, missing: false, tooLarge: false, binary: false, image: undefined } : f));
+        setFile((f) => (f ? { ...f, content: saved, mtimeMs: r.mtimeMs, size, missing: false, tooLarge: false, binary: false, image: undefined, videoMime: undefined } : f));
         // 저장 중에 본문이 바뀌었으면(더 쳤거나, 실행 취소로 원래대로 돌아갔거나) 그건 디스크와 다른 미저장 상태다.
         // 실행 취소로 원본과 같아진 경우 onChange 는 dirty 를 껐으므로 여기서 다시 켜야 한다 — 안 켜면 닫을 때 확인 없이 사라진다.
         const latest = textRef.current;
@@ -224,6 +226,7 @@ export function FileEditor({
     [file, text],
   );
   const hasDiff = diff !== null && (diff.added > 0 || diff.deleted > 0);
+  const videoMime = !editable && file?.videoMime;
   const tooLarge = file?.tooLarge && !editable;
   const largeHtml = tooLarge && isHtml && isHtmlFile(file.path) && !file.binary;
   const previewOnly = largeHtml && file.size <= MAX_HTML_PREVIEW_BYTES;
@@ -244,6 +247,13 @@ export function FileEditor({
           {file?.relPath ?? path}
         </span>
         {status && <span className={`label rounded px-1.5 py-0.5 ${status.cls}`}>{t(`panel.editor.status.${status.kind}`)}</span>}
+        {videoMime && videoSize !== null && (
+          <span className="mono shrink-0 text-muted" title={videoMime}>
+            {videoSize < 1024 * 1024 ? `${(videoSize / 1024).toFixed(1)} KB`
+              : videoSize < 1024 ** 3 ? `${(videoSize / 1024 ** 2).toFixed(1)} MB`
+              : `${(videoSize / 1024 ** 3).toFixed(2)} GB`}
+          </span>
+        )}
         {previewOnly && (
           <span data-html-preview-only className="shrink-0 text-muted"
             title={t("panel.editor.htmlEditLimit", { size: MAX_HTML_EDIT_BYTES / 1024 / 1024 })}>
@@ -314,7 +324,7 @@ export function FileEditor({
             {saveMsg.ok ? t("panel.editor.saved") : saveMsg.text}
           </span>
         )}
-        {!largeHtml && <button
+        {!largeHtml && !videoMime && <button
           onClick={() => void save()}
           disabled={!editable || !dirty || saving}
           className="flex items-center gap-1 rounded-md bg-primary px-2 py-0.5 font-medium text-on-primary hover:bg-primary-hover disabled:opacity-40"
@@ -354,9 +364,12 @@ export function FileEditor({
       <div className="min-h-0 flex-1 overflow-hidden bg-inset">
         {error && <Empty>{t("panel.editor.readFailed", { error })}</Empty>}
         {!error && !file && <Empty>{t("common.loading")}</Empty>}
-        {!editable && file?.missing && <Empty>{t("panel.editor.noFile")}</Empty>}
+        {!editable && !videoMime && file?.missing && <Empty>{t("panel.editor.noFile")}</Empty>}
         {!editable && file?.image && <ImagePreview src={file.image.dataUrl} mime={file.image.mime} size={file.size} />}
-        {!editable && file?.binary && !file.image && !file.tooLarge && <Empty>{t("panel.editor.binary")}</Empty>}
+        {videoMime && (
+          <VideoPreview cwd={cwd} path={path} visible={visible} onSize={setVideoSize} />
+        )}
+        {!editable && file?.binary && !file.image && !videoMime && !file.tooLarge && <Empty>{t("panel.editor.binary")}</Empty>}
         {tooLarge && !previewOnly && (
           <Empty>{largeHtml ? t("panel.editor.htmlTooLarge", { size: MAX_HTML_PREVIEW_BYTES / 1024 / 1024 })
             : file.binary ? t("panel.editor.imageTooLarge") : t("panel.editor.tooLarge")}</Empty>

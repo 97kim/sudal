@@ -7,6 +7,7 @@ import { isHtmlFile, MAX_FILE_BYTES, MAX_HTML_EDIT_BYTES } from "@shared/file-li
 import { isInsideRel, isWithin } from "./path-within";
 import type { DirEntryDto, FileViewDto } from "@shared/ipc";
 import { mt } from "./i18n";
+import { videoMimeOf } from "./video-preview";
 
 export { MAX_FILE_BYTES };
 /** 이미지 미리보기 상한. data URL 로 IPC 를 타므로 너무 크면 렌더러가 버벅인다. */
@@ -102,10 +103,17 @@ export async function readFileView(cwd: string, requested: string, env: NodeJS.P
     mtimeMs: null,
   };
 
+  const videoMime = mode === "editor" ? videoMimeOf(path) : null;
   try {
     const stat = await fs.stat(path);
     out.size = stat.size;
     out.mtimeMs = stat.mtimeMs;
+    // 에디터의 영상은 재생할 구간만 따로 읽는다. 본문이나 Git HEAD를 메모리에 올리지 않는다.
+    if (videoMime) {
+      out.binary = true;
+      if (stat.isFile()) out.videoMime = videoMime;
+      return out;
+    }
     const imageMime = imageMimeOf(path);
     if (imageMime) {
       // 이미지는 텍스트로 열지 않고 미리보기 data URL 만 준다(SVG 도 <img> 로만 그리므로 스크립트가 돌지 않는다).
@@ -132,6 +140,11 @@ export async function readFileView(cwd: string, requested: string, env: NodeJS.P
     }
   } catch {
     out.missing = true;
+    // 삭제된 영상은 Git의 바이너리나 LFS 포인터를 복원할 텍스트로 열지 않는다.
+    if (videoMime) {
+      out.videoMime = videoMime;
+      return out;
+    }
   }
 
   // 큰 HTML을 입력할 때마다 전체 diff를 계산하지 않도록 HEAD도 일반 파일 한도 안에서만 읽는다.
