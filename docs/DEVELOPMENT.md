@@ -181,7 +181,11 @@ CLI 를 붙일 때는 그 값을 준다(`SUDAL_USERDATA=$PWD/userdata`). 스크�
 
 음성 입력은 `yarn build` 후 루트에서 `node e2e/check-dictation.cjs`로 검사한다. 임시 프로필과 Web Audio 가상 마이크를 사용해 실제 마이크나 모델 다운로드 없이 테스트한다.
 모델 선택과 저장, 다운로드 중 탭 전환, 초기화 실패 후 재시도, 녹음 전 마이크 사용 여부를 확인한다. 한글 조합 중 녹음 시작, 검색창 포커스 유지, 승인 요청과 녹음 단축키의 우선순위도 검사한다.
+가상 마이크로 호출어를 세 번 등록한 뒤 다른 소리를 무시하는지, 활성 탭에서만 녹음을 시작하고 창 전환이나 대기 해제 시 마이크를 닫는지 확인한다. 실제 마이크로 시험할 때는 “헤이 수달”을 말한 뒤 녹음 표시가 켜질 때까지 기다린다.
+화자 확인은 기본 E2E에서 모델 응답을 대체해 등록 중 창 전환, 마이크 재연결, 저장 실패와 재시도, 검색 중 호출 차단, 목소리 불일치, 확인 도중 탭 이동, 모델 누락을 검사한다. 실제 확인에는 `설정 → 일반 → 내 목소리에만 반응`을 사용한다. 한 사람의 목소리로 등록한 뒤 같은 사람과 다른 사람이 번갈아 호출한다. `src/main/speaker.test.ts`는 음성 버퍼 검증, 등록 일관성, 화자 비교와 손상된 등록 정보 처리를 검사한다.
 `src/main/dictation.test.ts`에서는 워커 종료와 시간 초과를 재현해 녹음 복구, 모델별 GPU·CPU 전환, 재시도 중 취소를 검사한다.
+`node e2e/check-dictation.cjs --speaker model.onnx 등록1.wav 등록2.wav 등록3.wav 같은사람.wav 다른사람.wav`로 실제 화자 모델을 검사한다. 앱과 같은 모델과 같은 호출어를 말한 다섯 파일을 준비한다. 테스트는 한글 경로의 임시 프로필을 사용하고 모델을 다운로드하지 않는다. `SUDAL_E2E_ASAR`를 빌드한 `app.asar`의 경로로 지정하면 패키지 내부 코드로 실행한다. 릴리즈 빌드에서는 `node e2e/check-speaker-package.cjs`가 대상 OS에서 패키지의 네이티브 모듈 로딩과 특징 데이터 암복호화를 검사한다.
+
 `node e2e/check-dictation.cjs /path/to/ggml-small-q5_1.bin /path/to/ko.wav`로 실행하면 같은 테스트에서 실제 인식 모듈을 쓴다. 모델은 `src/main/dictation-model.ts`에 등록된 원래 파일 이름(`ggml-small-q5_1.bin`, `ggml-small-q8_0.bin`, `ggml-large-v3-turbo-q5_0.bin`)을 유지한다. 테스트가 파일 이름으로 모델을 고른다. 음성은 “음성”이 들어 있는 한국어 문장을 사용한다.
 Mac에서 Windows 패키지를 빌드할 때는 `yarn install --frozen-lockfile`로 받은 Yarn 1 캐시에서 Windows용 모듈을 가져온다.
 

@@ -23,7 +23,7 @@ import type { SnippetDto } from "./snippets";
 import type { SearchHit } from "./transcript-search";
 import type { WorkspaceModel } from "./workspace-model";
 import type { PricingEntry, UsageFilter, UsageSummary } from "./usage";
-import type { DictationInitResult, DictationLanguage, DictationModelId, DictationResult, DictationStatus } from "./dictation";
+import type { DictationInitResult, DictationLanguage, DictationModelId, DictationResult, DictationStatus, SpeakerResult } from "./dictation";
 
 export const HTML_PREVIEW_PARTITION = "sudal-html-preview";
 
@@ -238,6 +238,9 @@ export type CompactResult =
 
 export const IPC = {
   dictationStatus: "dictation:status",
+  saveWake: "dictation:save-wake",
+  speakerSetup: "dictation:speaker-setup",
+  speakerCheck: "dictation:speaker-check",
   dictationDownload: "dictation:download",
   dictationProgress: "dictation:progress",
   dictationInitialize: "dictation:initialize",
@@ -908,6 +911,9 @@ export interface SudalApi {
   };
   dictation: {
     status(): Promise<{ model: DictationModelId; status: DictationStatus }>;
+    saveWake(value: string | null): Promise<boolean>;
+    speakerSetup(id: string, download: boolean): Promise<boolean>;
+    speakerCheck(id: string, pcm: ArrayBuffer, samples: string[]): Promise<SpeakerResult>;
     download(id: string, model: DictationModelId): Promise<boolean>;
     onProgress(listener: (id: string, percent: number) => void): () => void;
     initialize(id: string, model: DictationModelId): Promise<DictationInitResult>;

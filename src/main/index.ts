@@ -2376,6 +2376,10 @@ function configureChatPermissions() {
 function registerIpc() {
   const isMainFrame = (event: Electron.IpcMainInvokeEvent | Electron.IpcMainEvent) =>
     event.sender === liveMainWindow()?.webContents && event.senderFrame === event.sender.mainFrame;
+  ipcMain.handle(IPC.speakerSetup, (e, id, download) =>
+    isMainFrame(e) && dictation.speakerSetup(id, download === true));
+  ipcMain.handle(IPC.speakerCheck, (e, id, pcm, samples) =>
+    isMainFrame(e) ? dictation.speakerCheck(id, pcm, samples) : "failed");
   ipcMain.handle(IPC.dictationStatus, async e => {
     if (!isMainFrame(e)) return { model: dictation.defaultModel, status: "unsupported" };
     const { dictationModel } = store.loadSettings<Partial<AppSettingsDto>>({});
@@ -2694,6 +2698,7 @@ function registerIpc() {
     shell.openPath(logger.dir).then(() => undefined),
   );
   rendererState = new RendererState(app.getPath("userData"));
+  ipcMain.handle(IPC.saveWake, (e, value) => isMainFrame(e) && rendererState.saveWake(value));
   ipcMain.handle(IPC.stateLoad, () => rendererState.load());
   ipcMain.on(IPC.stateSet, (_e, key: unknown, value: unknown) => {
     if (typeof key === "string" && (typeof value === "string" || value === null)) rendererState.set(key, value);

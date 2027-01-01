@@ -118,6 +118,20 @@ Sudal loads the model when recording starts. On Apple Silicon, Sudal uses the GP
 
 Sudal processes audio on your device and discards the recording. The text stays in your draft. Review it, make any edits, and press **Enter** to send.
 
+### Starting with “Hey Sudal”
+
+This option is off by default. After setting up the voice typing model, go to **Settings → General → Start voice typing with “Hey Sudal” → Set up and enable**. Say “Hey Sudal” three times in a quiet place. Pause after each repetition until the counter changes.
+
+When you see **Mic on** below the chat input, say “Hey Sudal” and wait for **Recording** before dictating. Sudal listens in the active chat while the window is in the foreground. In split view, only the selected pane receives your text. Listening pauses when you switch apps.
+
+During enrollment, switching apps turns the microphone off and keeps your progress until you return. If the microphone disconnects, reconnect it and click **Try again** below the chat input. If saving fails, listening stops. Check disk space and write permissions, then retry before restarting Sudal.
+
+Listening keeps the microphone on. Sudal saves frequency patterns from setup on your device and does not transcribe background audio while waiting. Click **×** next to the indicator to stop listening or **Delete voice patterns** in Settings to remove the saved patterns. If you change microphones or move to a noisier room, you may need to retrain the phrase.
+
+**Respond only to my voice** is off by default. For first-time setup, select it before clicking **Set up and enable**. If you already have a wake phrase, selecting the option starts speaker enrollment immediately. The first setup downloads a speaker model (about 28 MB). Have the same person say “Hey Sudal” three times. Canceling keeps your previous settings.
+
+Sudal checks the speaker on your device only after detecting a likely wake phrase. It encrypts the saved speaker features and discards the audio. Turning the option off keeps your registration until you choose **Delete voice patterns**. The microphone button and keyboard shortcut still work for anyone. Similar voices and recordings can trigger the phrase, so do not rely on it for authentication.
+
 ## Prompt snippets
 
 Save instructions you paste often under a name, and pull them up in the input box with `/name`. In the "/" palette, snippets come before slash commands, and

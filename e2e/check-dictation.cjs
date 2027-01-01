@@ -8,7 +8,9 @@ const { pathToFileURL } = require('node:url');
 const { _electron } = require('playwright-core');
 
 (async () => {
-  const [model, wav] = process.argv.slice(2);
+  const speaker = process.argv[2] === '--speaker' ? process.argv.slice(3) : null;
+  if (speaker) assert.equal(speaker.length, 6, 'Pass a speaker model, four owner WAVs and one other speaker WAV');
+  const [model, wav] = speaker ? [] : process.argv.slice(2);
   assert.equal(Boolean(model), Boolean(wav), 'Pass both a model and a WAV, or neither');
   const models = {
     small: ['ggml-small-q5_1.bin', 'Whisper Small Q5', 190],
@@ -18,7 +20,7 @@ const { _electron } = require('playwright-core');
   const modelId = model ? Object.keys(models).find(id => models[id][0] === path.basename(model)) : 'turbo';
   assert.ok(modelId, 'Unknown model filename');
   const repo = path.resolve(__dirname, '..');
-  const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'sudal-dictation-'));
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), speaker ? '수달 화자-' : 'sudal-dictation-'));
   const home = path.join(profile, 'home');
   fs.mkdirSync(home);
   const save = (file, data) => fs.writeFileSync(path.join(profile, file), JSON.stringify(data));
@@ -48,6 +50,8 @@ const { _electron } = require('playwright-core');
     globalThis.cancellations = [];
     globalThis.downloads = [];
     globalThis.initializations = [];
+    globalThis.speakerSetups = [];
+    globalThis.speakerChecks = [];
     const pending = new Map();
     ipcMain.on('dictation:prepare', (_, id, model) => globalThis.preparations.push({ id, model }));
     ipcMain.on('dictation:cancel', (_, id) => {
@@ -67,6 +71,19 @@ const { _electron } = require('playwright-core');
       if (channel === 'chat:abort') return handle(channel, (_, tab) => { globalThis.aborts.push(tab); return true; });
       if (channel === 'chat:send') return handle(channel, () => { globalThis.sends++; return { ok: true }; });
       if (!${Boolean(model)}) {
+        if (channel === 'dictation:save-wake') return handle(channel, (e, value) => !globalThis.failSave && fn(e, value));
+        if (${Boolean(speaker)} && channel === 'dictation:speaker-setup') return handle(channel, (e, id) => fn(e, id, false));
+        if (${Boolean(speaker)} && channel === 'dictation:speaker-check') return handle(channel, fn);
+        if (channel === 'dictation:speaker-setup') return handle(channel, (_, id, download) => {
+          globalThis.speakerSetups.push(download);
+          return !globalThis.speakerUnavailable;
+        });
+        if (channel === 'dictation:speaker-check') return handle(channel, async (_, id, pcm, samples) => {
+          if (!(pcm instanceof ArrayBuffer) || !new Float32Array(pcm).some(x => x > 0.01)) return 'failed';
+          globalThis.speakerChecks.push(samples.length);
+          if (globalThis.waitForSpeaker) await new Promise(resolve => { globalThis.releaseSpeaker = resolve; });
+          return globalThis.speakerAnswer ?? (samples.length === 3 ? 'match' : { sample: 'sample' + samples.length });
+        });
         if (channel === 'dictation:status') return handle(channel, async e => {
           const { model } = await fn(e);
           const status = globalThis.ready === model ? 'ready' : globalThis.installed === model ? 'needsSetup' : 'missing';
@@ -95,7 +112,7 @@ const { _electron } = require('playwright-core');
       }
       return handle(channel, fn);
     };
-    await import(${JSON.stringify(pathToFileURL(path.join(repo, 'out/main/index.js')).href)});`);
+    await import(${JSON.stringify(pathToFileURL(path.resolve(process.env.SUDAL_E2E_ASAR || repo, 'out/main/index.js')).href)});`);
   const env = { ...process.env, HOME: home, USERPROFILE: home, CODEX_HOME: path.join(home, '.codex'),
     SUDAL_E2E_MOCK_KEYCHAIN: '1', SUDAL_APPROVED_ROOTS: home };
   delete env.ELECTRON_RUN_AS_NODE;
@@ -108,6 +125,10 @@ const { _electron } = require('playwright-core');
     if (legacy) {
       fs.mkdirSync(path.dirname(localFile));
       fs.copyFileSync(model, localFile);
+    }
+    if (speaker) {
+      fs.mkdirSync(path.dirname(localFile), { recursive: true });
+      fs.copyFileSync(speaker[0], path.join(profile, 'dictation', '3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx'));
     }
     app = await _electron.launch({ args: [bootstrap], cwd: repo, env });
     page = await app.firstWindow();
@@ -145,6 +166,53 @@ const { _electron } = require('playwright-core');
     };
     await input.waitFor();
     await switchTo('tab-a');
+    if (speaker) {
+      await app.evaluate(() => { globalThis.ready = 'balanced'; });
+      await page.evaluate(async clips => {
+        document.hasFocus = () => true;
+        const context = new AudioContext({ sampleRate: 16000 });
+        window.clips = await Promise.all(clips.map(data =>
+          context.decodeAudioData(Uint8Array.from(atob(data), c => c.charCodeAt(0)).buffer)));
+        navigator.mediaDevices.getUserMedia = async () => {
+          await context.resume();
+          const out = context.createMediaStreamDestination();
+          window.speak = i => new Promise(resolve => {
+            const voice = context.createBufferSource();
+            voice.buffer = window.clips[i];
+            voice.connect(out);
+            voice.onended = resolve;
+            voice.start(context.currentTime + 0.1);
+          });
+          return out.stream;
+        };
+      }, speaker.slice(1).map(file => fs.readFileSync(file).toString('base64')));
+      const wake = page.locator('[data-setting="wake-word"]');
+      const listening = composer.locator('[data-wake-status="listening"]');
+      await page.locator('nav button[title="설정"]').click();
+      await wake.locator('[data-wake-personal]').check();
+      await wake.locator('[data-wake-enroll]').click();
+      for (let i = 0; i < 3; i++) {
+        await wake.locator('[data-wake-samples="' + i + '"]').waitFor();
+        await page.evaluate(i => window.speak(i), i);
+      }
+      await wake.locator('[data-wake-enabled]:checked').waitFor();
+      const state = JSON.parse(fs.readFileSync(path.join(profile, 'renderer-state.json'), 'utf8'));
+      const samples = JSON.parse(state['dictation.wake.v1']).speaker.samples;
+      assert.equal(samples.length, 3);
+      // Exercise the real model even when the phrase matcher would already reject this voice.
+      assert.equal(await page.evaluate(samples => window.sudal.dictation.speakerCheck(
+        'other', window.clips[4].getChannelData(0).slice().buffer, samples), samples), 'mismatch');
+      await page.locator('nav button[title="채팅"]').click();
+      await listening.waitFor();
+      await page.evaluate(() => window.speak(3));
+      await recording();
+      await input.press('Escape');
+      await listening.waitFor();
+      assert.equal(await app.evaluate(() => globalThis.sends), 0);
+      assert.deepEqual(errors, []);
+      console.log('Speaker enrollment, mismatch, wake and cancellation: passed');
+      return;
+    }
     assert.deepEqual(await page.evaluate(async () => Promise.all(['microphone', 'camera'].map(async name =>
       (await navigator.permissions.query({ name })).state))), ['granted', 'denied']);
     await page.evaluate(async base64 => {
@@ -464,6 +532,201 @@ const { _electron } = require('playwright-core');
       assert.ok(await prompt.isVisible());
       await page.keyboard.press('Enter');
       assert.deepEqual(await app.evaluate(() => globalThis.answers), [{ tab: 'tab-a', id: 'demo', behavior: 'allow' }]);
+
+      // Use the real AudioWorklet in a background test window. No hardware or speech model.
+      const settings = page.locator('nav button[title="설정"]');
+      const chat = page.locator('nav button[title="채팅"]');
+      const wake = page.locator('[data-setting="wake-word"]');
+      const listening = composer.locator('[data-wake-status="listening"]');
+      const live = () => page.evaluate(() => window.micTracks.filter(t => t.readyState === 'live').length);
+      const speak = (reverse = false) => page.evaluate(reverse => window.speak(reverse), reverse);
+      const beforeWake = await app.evaluate(() => globalThis.calls.length);
+      await page.evaluate(() => {
+        window.front = true;
+        document.hasFocus = () => window.front;
+        window.denied = true;
+      });
+      await settings.click();
+      await wake.waitFor();
+      assert.equal(await live(), 0);
+      await wake.locator('[data-wake-enroll]').click();
+      assert.match(await wake.locator('[role="alert"]').innerText(), /마이크/);
+      assert.ok(await released());
+      await page.evaluate(() => { window.denied = false; window.hold = true; window.grant = null; });
+      await wake.locator('[data-wake-enroll]').click();
+      await page.waitForFunction(() => !!window.grant);
+      await wake.locator('[data-wake-cancel]').click();
+      const pendingTrack = await page.evaluate(() => { window.grant(); return window.micTracks.length; });
+      await page.waitForFunction(n => window.micTracks[n]?.readyState === 'ended', pendingTrack);
+      // The system permission dialog can take focus while getUserMedia is pending.
+      await page.evaluate(() => { window.grant = null; });
+      await wake.locator('[data-wake-enroll]').click();
+      await page.waitForFunction(() => !!window.grant);
+      const backgroundTrack = await page.evaluate(() => {
+        window.front = false;
+        window.dispatchEvent(new Event('blur'));
+        window.grant();
+        return window.micTracks.length;
+      });
+      await page.waitForFunction(n => window.micTracks[n]?.readyState === 'ended', backgroundTrack);
+      await page.evaluate(() => {
+        window.hold = false;
+        const context = new AudioContext();
+        navigator.mediaDevices.getUserMedia = async () => {
+          await context.resume();
+          const out = context.createMediaStreamDestination();
+          window.micTracks.push(out.stream.getAudioTracks()[0]);
+          window.speak = reverse => new Promise(resolve => {
+            const voice = context.createOscillator();
+            const frequencies = [360, 1900, 780, 3750, 1250];
+            if (reverse) frequencies.reverse();
+            const start = context.currentTime + 0.08;
+            frequencies.forEach((hz, i) => voice.frequency.setValueAtTime(hz, start + i * 0.16));
+            voice.connect(out);
+            voice.onended = resolve;
+            voice.start(start);
+            voice.stop(start + 0.8);
+          });
+          return out.stream;
+        };
+        window.front = true;
+        window.dispatchEvent(new Event('focus'));
+      });
+      await wake.locator('[data-wake-samples="0"]').waitFor();
+      await wake.locator('[data-wake-cancel]').click();
+      assert.ok(await released());
+      await wake.locator('[data-wake-enroll]').click();
+      for (let i = 0; i < 3; i++) {
+        await wake.locator('[data-wake-samples="' + i + '"]').waitFor();
+        await speak();
+      }
+      await wake.locator('[data-wake-enabled]:checked').waitFor();
+      assert.ok(await released());
+      await chat.click();
+      await listening.waitFor();
+      await page.evaluate(() => window.micTracks.at(-1).dispatchEvent(new Event('ended')));
+      await composer.locator('[data-wake-status="microphone"]').waitFor();
+      assert.ok(await released());
+      await composer.locator('[data-wake-retry]').click();
+      await listening.waitFor();
+      const oldTrack = await page.evaluate(() => window.micTracks.length - 1);
+      await switchTo('tab-b');
+      await listening.waitFor();
+      assert.equal(await live(), 1);
+      assert.equal(await page.evaluate(i => window.micTracks[i].readyState, oldTrack), 'ended');
+      await page.evaluate(() => { window.front = false; window.dispatchEvent(new Event('blur')); });
+      await listening.waitFor({ state: 'hidden' });
+      assert.ok(await released());
+      await page.evaluate(() => { window.front = true; window.dispatchEvent(new Event('focus')); });
+      await listening.waitFor();
+      await input.fill('두 번째 탭');
+      await page.locator('[data-search-button]').first().click();
+      await search.fill('호출어가 포커스를 가져가지 않아야 함');
+      await speak();
+      await page.waitForTimeout(550);
+      assert.ok(await search.evaluate(el => el === document.activeElement));
+      assert.ok(await listening.isVisible());
+      await page.keyboard.press('Escape');
+      await search.waitFor({ state: 'hidden' });
+      await speak(true);
+      await page.waitForTimeout(550);
+      assert.ok(await listening.isVisible());
+      assert.equal(await input.inputValue(), '두 번째 탭');
+      await speak();
+      await recording();
+      assert.equal(await live(), 1);
+      assert.equal(await app.evaluate(() => globalThis.calls.length), beforeWake);
+      await speak();
+      await input.press('Enter');
+      await listening.waitFor();
+      assert.equal(await input.inputValue(), '두 번째 탭 음성 입력');
+      assert.equal(await app.evaluate(() => globalThis.calls.length), beforeWake + 1);
+      await listening.click();
+      await listening.waitFor({ state: 'hidden' });
+      assert.ok(await released());
+      await settings.click();
+      assert.equal(await wake.locator('[data-wake-enabled]').isChecked(), false);
+      await wake.locator('[data-wake-enabled]').check();
+      await chat.click();
+      await listening.waitFor();
+      await settings.click();
+      assert.ok(await released());
+      // Existing profiles stay unverified until three fresh speaker samples have succeeded.
+      const personal = wake.locator('[data-wake-personal]');
+      assert.equal(await personal.isChecked(), false);
+      assert.deepEqual(await app.evaluate(() => globalThis.speakerSetups), []);
+      await personal.check();
+      await wake.locator('[data-wake-samples="0"]').waitFor();
+      await wake.locator('[data-wake-cancel]').click();
+      assert.equal(await personal.isChecked(), false);
+      await personal.check();
+      for (let i = 0; i < 3; i++) {
+        const prompt = wake.locator('[data-wake-samples="' + i + '"]');
+        await prompt.waitFor();
+        if (i === 1) {
+          await page.evaluate(() => { window.front = false; window.dispatchEvent(new Event('blur')); });
+          await prompt.waitFor({ state: 'hidden' });
+          assert.ok(await released());
+          await page.evaluate(() => { window.front = true; window.dispatchEvent(new Event('focus')); });
+          await prompt.waitFor();
+        }
+        await speak();
+      }
+      await wake.locator('[data-wake-enabled]:checked').waitFor();
+      assert.ok(await personal.isChecked());
+      assert.ok(await released());
+      assert.deepEqual(await app.evaluate(() => globalThis.speakerChecks), [0, 1, 2]);
+      await personal.uncheck();
+      await personal.check();
+      await chat.click();
+      await listening.waitFor();
+      assert.match(await listening.innerText(), /내 목소리/);
+      assert.deepEqual(await app.evaluate(() => globalThis.speakerSetups), [true, true, false]);
+      await page.locator('[data-search-button]').first().click();
+      await search.fill('검색 중 화자 확인 차단');
+      await speak();
+      await page.waitForTimeout(550);
+      assert.deepEqual(await app.evaluate(() => globalThis.speakerChecks), [0, 1, 2]);
+      await page.keyboard.press('Escape');
+      await search.waitFor({ state: 'hidden' });
+      await app.evaluate(() => { globalThis.speakerAnswer = 'retry'; });
+      await speak();
+      await waitForMain(() => globalThis.speakerChecks.length === 4);
+      await app.evaluate(() => { globalThis.speakerAnswer = 'mismatch'; });
+      await speak();
+      await waitForMain(() => globalThis.speakerChecks.length === 5);
+      await page.waitForTimeout(200);
+      assert.ok(await listening.isVisible());
+      await app.evaluate(() => { globalThis.speakerAnswer = 'match'; globalThis.waitForSpeaker = true; });
+      await speak();
+      await waitForMain(() => globalThis.speakerChecks.length === 6);
+      await switchTo('tab-a');
+      await listening.waitFor();
+      await app.evaluate(() => { globalThis.waitForSpeaker = false; globalThis.releaseSpeaker(); });
+      await page.waitForTimeout(200);
+      assert.ok(await listening.isVisible());
+      await switchTo('tab-b');
+      await listening.waitFor();
+      await speak();
+      await recording();
+      await app.evaluate(() => { globalThis.speakerUnavailable = true; });
+      await input.press('Escape');
+      await composer.locator('[data-wake-status="wakeSpeakerError"]').waitFor();
+      assert.ok(await released(), 'missing speaker model must not allow unrestricted listening');
+      await settings.click();
+      await app.evaluate(() => { globalThis.failSave = true; });
+      await wake.locator('[data-wake-delete]').click();
+      const alert = wake.locator('[role="alert"]');
+      await alert.waitFor();
+      assert.equal(await wake.locator('[data-wake-enabled]').isChecked(), false);
+      assert.ok(await released());
+      await app.evaluate(() => { globalThis.failSave = false; });
+      await alert.locator('button').click();
+      await wake.locator('[data-wake-enabled]').waitFor({ state: 'detached' });
+      await chat.click();
+      await switchTo('tab-a');
+      assert.equal(await input.inputValue(), '승인 대기 음성 입력');
+      assert.ok(await released());
     } else {
       assert.deepEqual(await page.evaluate(id =>
         window.sudal.dictation.transcribe('silence', new ArrayBuffer(32000), 'ko', id), modelId), { error: 'silent' });

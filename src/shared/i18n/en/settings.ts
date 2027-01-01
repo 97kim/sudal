@@ -66,6 +66,18 @@ export const settings: DeepPartial<typeof ko> = {
       turbo: "Higher accuracy · slower transcription",
     },
   },
+  wakeWord: {
+    personal: "Respond only to my voice",
+    personalHint: "First use downloads a speaker model (about 28 MB) and requires three repetitions of “Hey Sudal”. Your voice features are encrypted on this device. Similar voices and recordings may still trigger voice typing.",
+    preparing: "Preparing speaker verification… The first download is about 28 MB.",
+    title: "Start voice typing with “Hey Sudal”",
+    description: "Say “Hey Sudal” three times in a quiet place. When enabled, the microphone listens for the phrase in the active chat while Sudal is in the foreground. Only sound patterns are saved on this device. No recordings are kept. Wait for “Recording” before you continue speaking.",
+    enroll: "Set up and enable",
+    repeat: "Say “Hey Sudal” once, then pause ({{n}}/{{total}})",
+    enabled: "Listen for the wake phrase",
+    replace: "Retrain and enable",
+    remove: "Delete voice patterns",
+  },
   codexComposerPredictions: {
     title: "Codex next message suggestions",
     description: "When Codex uses the default OpenAI connection, Sudal sends an excerpt of the latest request and reply in a separate call to suggest a next message. This can count toward Codex usage.",

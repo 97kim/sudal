@@ -6,9 +6,8 @@ const { join } = require("node:path");
 
 // Mac에서 package:win을 돌리면 Yarn 1은 Windows 전용 optionalDependency를 캐시에만 둔다.
 // 호스트 node_modules는 건드리지 않고 같은 버전의 Windows 파일만 패키지에 매핑한다.
-function windowsWhisperFiles() {
-  const name = "@fugood/node-whisper-win32-x64";
-  if (!process.argv.includes("--win") || process.platform === "win32" || existsSync(`node_modules/${name}/index.node`)) return [];
+function windowsSpeechFiles(name) {
+  if (!process.argv.includes("--win") || process.platform === "win32" || existsSync(`node_modules/${name}/package.json`)) return [];
   const version = require("./package.json").optionalDependencies[name];
   const yarn = process.env.npm_execpath;
   const cache = yarn?.endsWith("yarn.js")
@@ -17,7 +16,7 @@ function windowsWhisperFiles() {
   const folder = readdirSync(cache).find(dir => dir.startsWith(`npm-${name.replace("/", "-")}-${version}-`));
   if (!folder) throw new Error(`Run yarn install --frozen-lockfile to cache ${name}@${version}`);
   const to = `node_modules/${name}`;
-  return [{ from: join(cache, folder, to), to, filter: ["index.node", "**/*.dll", "package.json"] }];
+  return [{ from: join(cache, folder, to), to, filter: ["*.node", "index.js", "**/*.dll", "package.json"] }];
 }
 
 // 플랫폼마다 빼는 것이 달라 mac·win 의 files 에 각각 붙인다. 최상위 files 와 플랫폼 files 를 같이 두면
@@ -39,7 +38,7 @@ module.exports = {
   artifactName: "sudal-${version}-${arch}.${ext}",
   directories: { output: "release" },
   // node-pty 의 네이티브 바이너리(pty.node, spawn-helper)는 asar 안에서 실행할 수 없다.
-  asarUnpack: ["node_modules/node-pty/**", "**/@fugood/node-whisper-*/**"],
+  asarUnpack: ["node_modules/node-pty/**", "**/@fugood/node-whisper-*/**", "**/sherpa-onnx-*/**"],
   // `sudal` CLI 와 에이전트용 가이드. Contents/Resources/cli/ 에 그대로 놓인다(앱의 Electron 을 node 로 써서 실행).
   extraResources: [
     { from: "cli", to: "cli", filter: ["**/*"] },
@@ -48,7 +47,7 @@ module.exports = {
   mac: {
     extraResources: [{ from: "build/ko.lproj/InfoPlist.strings", to: "ko.lproj/InfoPlist.strings" }],
     extendInfo: {
-      NSMicrophoneUsageDescription: "Sudal uses the microphone for on-device voice typing in the chat input.",
+      NSMicrophoneUsageDescription: "Sudal uses the microphone for on-device voice typing and, if enabled, to listen for “Hey Sudal” in the active chat.",
     },
     // GitHub Releases 에 올리는 것은 arm64 DMG 하나뿐이다. Intel 을 받거나 자동 업데이트를 붙이면
     // x64 와 zip(electron-updater 는 zip 으로 받는다)을 다시 추가한다.
@@ -70,6 +69,7 @@ module.exports = {
     files: [
       ...files,
       "!node_modules/@fugood/node-whisper-win32-*/**",
+      "!node_modules/sherpa-onnx-win-*/**",
       "!node_modules/node-pty/prebuilds/darwin-x64/**",
       "!node_modules/node-pty/prebuilds/win32-*/**",
     ],
@@ -87,7 +87,9 @@ module.exports = {
     files: [
       ...files,
       "!node_modules/@fugood/node-whisper-darwin-*/**",
-      ...windowsWhisperFiles(),
+      "!node_modules/sherpa-onnx-darwin-*/**",
+      ...windowsSpeechFiles("@fugood/node-whisper-win32-x64"),
+      ...windowsSpeechFiles("sherpa-onnx-win-x64"),
       "!node_modules/node-pty/build/**",
       "!node_modules/node-pty/prebuilds/darwin-*/**",
       "!node_modules/node-pty/prebuilds/win32-arm64/**",
@@ -115,6 +117,13 @@ module.exports = {
     const mac = context.electronPlatformName === "darwin";
     const resources = mac ? `${context.packager.appInfo.productFilename}.app/Contents/Resources` : "resources";
     const binding = { darwin: "node-whisper-darwin-arm64", win32: "node-whisper-win32-x64" }[context.electronPlatformName];
+    const speaker = mac ? "sherpa-onnx-darwin-arm64" : "sherpa-onnx-win-x64";
+    const libs = mac ? ["libsherpa-onnx-c-api.dylib", "libonnxruntime.dylib"] : ["sherpa-onnx-c-api.dll", "onnxruntime.dll"];
+    for (const file of ["package.json", "index.js", "sherpa-onnx.node", ...libs]) {
+      if (binding && !existsSync(join(context.appOutDir, resources, "app.asar.unpacked/node_modules", speaker, file))) {
+        throw new Error(`Missing native speaker dependency: ${speaker}/${file}`);
+      }
+    }
     if (binding && !existsSync(join(context.appOutDir, resources, "app.asar.unpacked/node_modules/@fugood", binding, "index.node"))) {
       throw new Error(`Missing native voice typing dependency: ${binding}`);
     }
