@@ -310,6 +310,7 @@ export const chat: DeepPartial<typeof ko> = {
     cancelRetry: "Cancel retry",
   },
   dictation: {
+    wakeAnalysisTimeout: "Voice verification timed out. Please try again.",
     wakeRepeat: "Couldn’t hear you clearly. Please say the phrase again.",
     wakeSaveError: "Listening paused because settings could not be saved. Previous settings may return after restart. Check disk space and write permissions, then retry.",
     wakeSaveRetry: "Wake settings not saved · Retry",

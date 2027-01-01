@@ -83,7 +83,8 @@ test("화자 분석을 취소하거나 시간 초과, 모델 오류가 발생하
     if (reason === "failed") child.emit("message", "failed");
     if (reason === "retry") child.emit("message", null);
     if (reason === "timeout") await new Promise(resolve => setTimeout(resolve, 15));
-    if (reason === "timeout" || reason === "retry") assert.equal(await pending, null);
+    if (reason === "timeout") assert.equal(await pending, "timeout");
+    else if (reason === "retry") assert.equal(await pending, null);
     else await assert.rejects(pending);
     child.emit("exit");
     controller.abort();

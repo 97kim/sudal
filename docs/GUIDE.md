@@ -124,6 +124,8 @@ This option is off by default. After setting up the voice typing model, go to **
 
 When you see **Mic on** below the chat input, say “Hey Sudal” and wait for **Recording** before dictating. Sudal listens in the active chat while the window is in the foreground. In split view, only the selected pane receives your text. Listening pauses when you switch apps.
 
+If Sudal misses your wake phrase, click **Test recognition** in the same settings. Say “Hey Sudal” in your usual voice, then pause. The result tells you whether the phrase or voice differed, or whether the audio was unclear. Testing leaves your saved patterns intact and never starts dictation.
+
 During enrollment, switching apps turns the microphone off and keeps your progress until you return. If the microphone disconnects, reconnect it and click **Try again** below the chat input. If saving fails, listening stops. Check disk space and write permissions, then retry before restarting Sudal.
 
 Listening keeps the microphone on. Sudal saves frequency patterns from setup on your device and does not transcribe background audio while waiting. Click **×** next to the indicator to stop listening or **Delete voice patterns** in Settings to remove the saved patterns. If you change microphones or move to a noisier room, you may need to retrain the phrase.
