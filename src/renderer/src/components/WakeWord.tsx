@@ -36,8 +36,13 @@ function useProfile() {
 }
 
 type Problem = "wakeSpeakerError" | "wakeModel" | "unsupported" | "denied" | "microphone" | "wakeTimeout";
-type Warning = "wakeSpeakerMismatch" | "wakeRepeat";
-type Mode = "enroll" | "standby" | null;
+type Warning = "wakeSpeakerMismatch" | "wakeRepeat" | "wakeAnalysisTimeout";
+type Mode = "enroll" | "standby" | "test" | null;
+type TestState = "testing" | "listeningAfterMiss" | "recognized" | "phraseMiss" | "speakerMiss" | "noSpeech" | null;
+
+function useWakeMatcher(profile: WakeProfile | null) {
+  return useMemo(() => profile && wakeMatcher(profile.samples, !!profile.speaker?.enabled), [profile]);
+}
 function useWakeMic(
   mode: Mode, speakerSamples: string[] | undefined,
   accept: (phrase: Phrase) => boolean,
@@ -47,18 +52,22 @@ function useWakeMic(
   const speaker = !!speakerSamples;
   const api = window.sudal.dictation;
   const [listening, setListening] = useState(false);
+  const accepts = useEffectEvent(accept);
   const receive = useEffectEvent(async ({ phrase, pcm }: WakeClip, id: string, signal: AbortSignal) => {
-    if (!accept(phrase)) return;
     if (!speakerSamples) return onPhrase(phrase);
     if (!pcm) return onError("wakeSpeakerError");
     const result = await api.speakerCheck(id, pcm, speakerSamples);
     if (signal.aborted || !document.hasFocus() || document.hidden) return;
+    if (result === "timeout") {
+      if (mode !== "standby") onError("wakeAnalysisTimeout");
+      return;
+    }
     if (result === "mismatch" || result === "retry") {
-      if (mode === "enroll") onError(result === "retry" ? "wakeRepeat" : "wakeSpeakerMismatch");
+      if (mode !== "standby") onError(result === "retry" ? "wakeRepeat" : "wakeSpeakerMismatch");
       return;
     }
     if (mode === "enroll" && typeof result === "object") onPhrase(phrase, result.sample);
-    else if (mode === "standby" && result === "match") onPhrase(phrase);
+    else if ((mode === "standby" || mode === "test") && result === "match") onPhrase(phrase);
     else onError("wakeSpeakerError");
   });
   const report = useEffectEvent(onError);
@@ -117,7 +126,9 @@ function useWakeMic(
       let checking = false;
       try {
         await listenForWakeWord(signal, speaker, clip => {
-          if (signal.aborted || !foreground() || checking) return;
+          if (signal.aborted || !foreground() || checking || !accepts(clip.phrase)) return;
+          // 15초는 발화를 기다리는 시간이다. 화자 분석은 워커의 별도 제한을 따른다.
+          if (mode === "test") clearTimeout(timeout);
           checking = true;
           void receive(clip, id, signal).catch(() => fail("wakeSpeakerError"))
             .finally(() => { checking = false; });
@@ -125,6 +136,7 @@ function useWakeMic(
         if (signal.aborted) return;
         if (!foreground()) return stop();
         if (mode === "enroll") timeout = setTimeout(() => fail("wakeTimeout"), 45_000);
+        if (mode === "test") timeout = setTimeout(() => fail("wakeTimeout"), 15_000);
         setListening(true);
       } catch (error) {
         fail(error instanceof DOMException && error.name === "NotAllowedError" ? "denied" : "microphone");
@@ -150,12 +162,12 @@ function useWakeMic(
 export function WakeWordStandby({ canWake, onWake }: { canWake: () => boolean; onWake: () => void }) {
   const { t } = useTranslation();
   const { profile, retry } = useProfile();
-  const match = useMemo(() => profile?.enabled ? wakeMatcher(profile.samples) : null, [profile]);
+  const match = useWakeMatcher(profile?.enabled ? profile : null);
   const [problem, setProblem] = useState<Problem | null>(null);
   const listening = useWakeMic(match && !problem ? "standby" : null,
     profile?.speaker?.enabled ? profile.speaker.samples : undefined,
     phrase => canWake() && !!match?.(phrase), () => { if (canWake()) onWake(); },
-    reason => { if (reason !== "wakeSpeakerMismatch" && reason !== "wakeRepeat") setProblem(reason); });
+    reason => { if (reason !== "wakeSpeakerMismatch" && reason !== "wakeRepeat" && reason !== "wakeAnalysisTimeout") setProblem(reason); });
   if (retry) return <button type="button" className="truncate text-err" onClick={retry}
     title={t("chat.dictation.wakeSaveError")}>{t("chat.dictation.wakeSaveRetry")}</button>;
   if (!profile?.enabled || (!listening && !problem)) return null;
@@ -188,12 +200,23 @@ export function WakeWordSettings() {
   const { profile, saving, retry } = useProfile();
   const [enrollment, setEnrollment] = useState<{ samples: Phrase[]; voices?: string[]; enabled: boolean } | null>(null);
   const [personal, setPersonal] = useState(false);
+  const [test, setTest] = useState<TestState>(null);
+  const testing = test === "testing" || test === "listeningAfterMiss";
+  const match = useWakeMatcher(profile);
   const [problem, setProblem] = useState<Problem | "wakeMismatch" | Warning | null>(null);
   const start = (verify: boolean, enabled = true) => {
     setProblem(null);
+    setTest(null);
     setEnrollment({ samples: [], voices: verify ? [] : undefined, enabled });
   };
-  const listening = useWakeMic(enrollment ? "enroll" : null, enrollment?.voices, phrase => {
+  const testVoices = profile?.speaker?.enabled ? profile.speaker.samples : undefined;
+  const listening = useWakeMic(testing ? "test" : enrollment ? "enroll" : null,
+    testing ? testVoices : enrollment?.voices, phrase => {
+    if (testing) {
+      if (match?.(phrase)) return true;
+      setTest("listeningAfterMiss");
+      return false;
+    }
     if (!enrollment) return false;
     if (enrollment.samples.some(sample => phraseDistance(sample, phrase) > 0.30)) {
       setProblem("wakeMismatch");
@@ -201,6 +224,7 @@ export function WakeWordSettings() {
     }
     return true;
   }, (phrase, sample) => {
+    if (testing) return setTest("recognized");
     if (!enrollment) return;
     setProblem(null);
     const samples = [...enrollment.samples, phrase];
@@ -215,12 +239,19 @@ export function WakeWordSettings() {
     save({ enabled, samples, speaker: voices ? { enabled: true, samples: voices } : undefined });
     setEnrollment(null);
   }, reason => {
+    if (testing) {
+      if (reason === "wakeSpeakerMismatch") return setTest("speakerMiss");
+      if (reason === "wakeTimeout") return setTest(test === "listeningAfterMiss" ? "phraseMiss" : "noSpeech");
+      if (reason === "wakeRepeat") return setTest("noSpeech");
+      setTest(null);
+    }
     setProblem(reason);
-    if (reason !== "wakeSpeakerMismatch" && reason !== "wakeRepeat") setEnrollment(null);
+    if (reason !== "wakeSpeakerMismatch" && reason !== "wakeRepeat" && reason !== "wakeAnalysisTimeout") setEnrollment(null);
   });
   const verify = profile ? !!profile.speaker?.enabled : personal;
   const toggleSpeaker = (enabled: boolean) => {
     setProblem(null);
+    setTest(null);
     if (!profile) setPersonal(enabled);
     else if (profile.speaker) save({ ...profile, speaker: { ...profile.speaker, enabled } });
     else if (enabled) start(true, profile.enabled);
@@ -237,7 +268,7 @@ export function WakeWordSettings() {
         <div className="my-3 rounded-md bg-panel-2 px-3 py-2">
           <label className="inline-flex items-center gap-2 text-[13px] font-medium">
             <input type="checkbox" data-wake-personal aria-describedby="wake-personal-help"
-              checked={enrollment ? !!enrollment.voices : verify} disabled={!!enrollment}
+              checked={enrollment ? !!enrollment.voices : verify} disabled={!!enrollment || testing}
               onChange={e => toggleSpeaker(e.target.checked)} />
             {t("settings.wakeWord.personal")}
           </label>
@@ -246,7 +277,14 @@ export function WakeWordSettings() {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          {enrollment ? <>
+          {testing ? <>
+            <span role="status" className="text-xs" data-wake-testing={listening || undefined} data-wake-stage={test}>
+              {listening ? t(`settings.wakeWord.${test}`) : t("chat.dictation.requesting")}
+            </span>
+            <button type="button" className={button} data-wake-cancel onClick={() => setTest(null)}>
+              {t("common.cancel")}
+            </button>
+          </> : enrollment ? <>
             <span role="status" className="flex items-center gap-2 text-xs" data-wake-samples={listening ? enrollment.samples.length : undefined}>
               {listening && <span className="size-2 rounded-full bg-err" />}
               {listening ? t("settings.wakeWord.repeat", { n: enrollment.samples.length + 1, total: WAKE_REPETITIONS }) : t(enrollment.voices ? "settings.wakeWord.preparing" : "chat.dictation.requesting")}
@@ -256,18 +294,26 @@ export function WakeWordSettings() {
             </button>
           </> : <>
             {profile && <label className="mr-2 flex items-center gap-2 text-xs">
-              <input type="checkbox" data-wake-enabled checked={profile.enabled} onChange={e => save({ ...profile, enabled: e.target.checked })} />
+              <input type="checkbox" data-wake-enabled checked={profile.enabled} onChange={e => { setTest(null); save({ ...profile, enabled: e.target.checked }); }} />
               {t("settings.wakeWord.enabled")}
             </label>}
+            {profile && !retry && <button type="button" className={button} data-wake-test
+              onClick={() => { setProblem(null); setTest("testing"); }}>
+              {t("settings.wakeWord.test")}
+            </button>}
             <button type="button" className={button} data-wake-enroll onClick={() => start(verify)}>
               {t(profile ? "settings.wakeWord.replace" : "settings.wakeWord.enroll")}
             </button>
-            {profile && <button type="button" className={button} data-wake-delete onClick={() => { save(null); setPersonal(false); setProblem(null); }}>
+            {profile && <button type="button" className={button} data-wake-delete onClick={() => { save(null); setTest(null); setPersonal(false); setProblem(null); }}>
               {t("settings.wakeWord.remove")}
             </button>}
           </>}
         </div>
       </fieldset>
+      {test && !testing && <p role="status" data-wake-result={test}
+        className={`mt-2 text-xs ${test === "recognized" ? "text-accent" : "text-muted"}`}>
+        {test === "recognized" && !profile?.enabled ? t("settings.wakeWord.recognizedOff") : t(`settings.wakeWord.${test}`)}
+      </p>}
       {retry && !enrollment && <p role="alert" className="mt-2 text-xs text-err">
         {t("chat.dictation.wakeSaveError")} <button className="underline" onClick={retry}>{t("chat.dictation.retry")}</button>
       </p>}

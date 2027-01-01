@@ -271,6 +271,7 @@ export const chat = {
     cancelRetry: "재시도 취소",
   },
   dictation: {
+    wakeAnalysisTimeout: "목소리 확인에 시간이 너무 오래 걸렸어요. 다시 시도해 주세요.",
     wakeRepeat: "목소리가 잘 들리지 않았어요. 같은 문구를 다시 말해 주세요.",
     wakeSaveError: "설정을 저장하지 못해 호출어 듣기를 멈췄습니다. 재시작하면 이전 설정이 적용될 수 있어요. 저장 공간과 쓰기 권한을 확인하고 다시 시도하세요.",
     wakeSaveRetry: "호출어 설정 저장 실패 · 다시 시도",

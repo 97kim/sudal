@@ -19,7 +19,7 @@ export function validSpeakerRequest(pcm: ArrayBuffer, samples: string[]) {
 }
 
 export function extract(model: string, pcm: ArrayBuffer, signal: AbortSignal,
-  fork = utilityProcess.fork, timeoutMs = 10_000): Promise<number[] | null> {
+  fork = utilityProcess.fork, timeoutMs = 10_000): Promise<number[] | null | "timeout"> {
   signal.throwIfAborted();
   const child = fork(join(import.meta.dirname, "speaker-worker.js"), [], {
     serviceName: "Sudal Speaker", stdio: "ignore",
@@ -27,7 +27,7 @@ export function extract(model: string, pcm: ArrayBuffer, signal: AbortSignal,
   return new Promise((resolve, reject) => {
     let started = false;
     let done = false;
-    const finish = (vector?: number[] | null) => {
+    const finish = (vector?: number[] | null | "timeout") => {
       if (done) return;
       done = true;
       clearTimeout(timer);
@@ -37,7 +37,7 @@ export function extract(model: string, pcm: ArrayBuffer, signal: AbortSignal,
       else reject(new Error("Speaker check failed"));
     };
     const cancel = () => finish();
-    const timer = setTimeout(() => finish(null), timeoutMs).unref();
+    const timer = setTimeout(() => finish("timeout"), timeoutMs).unref();
     signal.addEventListener("abort", cancel, { once: true });
     child.once("exit", () => { started = false; cancel(); });
     child.once("error", cancel);
@@ -80,5 +80,6 @@ export function checkVector(vector: number[], samples: string[], storage: Pick<t
 export async function verifySpeaker(model: string, pcm: ArrayBuffer, samples: string[], signal: AbortSignal) {
   const vector = await extract(model, pcm, signal);
   signal.throwIfAborted();
+  if (vector === "timeout") return "timeout" as const;
   return vector ? checkVector(vector, samples) : "retry" as const;
 }

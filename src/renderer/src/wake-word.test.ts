@@ -69,3 +69,76 @@ test("기존 호출어는 유지하고 손상된 화자 등록은 화자 제한�
   for (const bad of [null, {}, { ...saved, enabled: "1" }, { ...saved, samples: [] },
     { ...saved, samples: ["a", "", "c"] }, { ...saved, samples: [1, 2, 3] }]) assert.equal(read(bad), null);
 });
+
+test("화자 확인을 거칠 때에만 등록보다 느린 발음을 후보로 허용한다", () => {
+  const detector = new WakeDetector();
+  const samples = [6, 6, 7].map(n => play(detector, notes, n)[0]);
+  const slow = play(detector, notes, 11)[0];
+  const personal = wakeMatcher(samples, true);
+  assert.equal(wakeMatcher(samples)(slow), false);
+  assert.ok(personal(slow));
+  assert.equal(personal(play(detector, notes, 13)[0]), false);
+  assert.equal(personal(play(detector, [...notes].reverse(), 11)[0]), false);
+});
+
+test("화자 확인용 추가 비교는 인접 대역의 변화만 보완하며 원본을 바꾸지 않는다", () => {
+  const samples = [7, 8, 9].map(n => play(new WakeDetector(), notes, n)[0]);
+  const original = structuredClone(samples);
+  const shifted = samples[1].map(frame => frame.map((v, i) =>
+    Math.round(0.8 * v + 0.6 * (frame[i + 1] ?? 0))));
+  assert.equal(wakeMatcher(samples)(shifted), false);
+  assert.ok(wakeMatcher(samples, true)(shifted));
+  assert.equal(wakeMatcher(samples, true)([...shifted].reverse()), false);
+  assert.deepEqual(samples, original);
+});
+
+test("일부 대역을 부드럽게 하면 비슷해지는 다른 끝음은 개인 모드에서도 거절한다", () => {
+  const samples = [7, 8, 9].map(n => play(new WakeDetector(), notes, n)[0]);
+  const other = play(new WakeDetector(), [10, 64, 23, 118, 48])[0];
+  assert.equal(wakeMatcher(samples, true)(other), false);
+});
+
+function detect(parts: [Float32Array, number][]) {
+  const detector = new WakeDetector();
+  const clips: Phrase[] = [];
+  for (const [frame, count] of parts) {
+    for (let i = 0; i < count; i++) {
+      const clip = detector.push(frame);
+      if (clip) clips.push(clip);
+    }
+  }
+  return clips.map(clip => clip.length);
+}
+
+test("팬 소리가 있어도 마이크를 켠 직후부터 첫 호출어 전체를 보존한다", () => {
+  const flat = new Float32Array(WAKE_FFT_SIZE / 2).fill(-74);
+  const fan = flat.slice();
+  fan.fill(-55, 3, 9);
+  for (const noise of [flat, fan]) {
+    const phrase: [Float32Array, number][] = notes.map(bin => {
+      const frame = noise.slice();
+      frame[bin] = -25;
+      return [frame, 7];
+    });
+    for (const delay of [0, 5, 9, 10, 15, 16, 60]) {
+      assert.deepEqual(detect([[noise, delay], ...phrase, [noise, 60]]), [35]);
+    }
+    assert.deepEqual(detect([[noise, 200]]), []);
+  }
+});
+
+test("약하고 일정한 첫 200~240ms를 잡음으로 버리지 않는다", () => {
+  const onset = silence.slice().fill(-80);
+  onset.fill(-64, 6, 16);
+  onset.fill(-70, 28, 45);
+  for (const db of [-52, -46, -38, -26]) {
+    const rest: [Float32Array, number][] = notes.slice(1).map(bin => {
+      const frame = silence.slice().fill(-90);
+      frame[bin] = db;
+      return [frame, 5];
+    });
+    for (const n of [9, 10, 12]) {
+      assert.deepEqual(detect([[onset, n], ...rest, [silence, 24]]), [n + 20]);
+    }
+  }
+});

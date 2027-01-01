@@ -199,6 +199,11 @@ const { _electron } = require('playwright-core');
       const state = JSON.parse(fs.readFileSync(path.join(profile, 'renderer-state.json'), 'utf8'));
       const samples = JSON.parse(state['dictation.wake.v1']).speaker.samples;
       assert.equal(samples.length, 3);
+      await wake.locator('[data-wake-test]').click();
+      await wake.locator('[data-wake-testing]').waitFor();
+      await page.evaluate(() => window.speak(3));
+      await wake.locator('[data-wake-result="recognized"]').waitFor();
+      assert.equal(await app.evaluate(() => globalThis.preparations.length), 0);
       // Exercise the real model even when the phrase matcher would already reject this voice.
       assert.equal(await page.evaluate(samples => window.sudal.dictation.speakerCheck(
         'other', window.clips[4].getChannelData(0).slice().buffer, samples), samples), 'mismatch');
@@ -646,6 +651,12 @@ const { _electron } = require('playwright-core');
       assert.ok(await released());
       await settings.click();
       assert.equal(await wake.locator('[data-wake-enabled]').isChecked(), false);
+      await wake.locator('[data-wake-test]').click();
+      await wake.locator('[data-wake-testing]').waitFor();
+      await speak();
+      assert.match(await wake.locator('[data-wake-result="recognized"]').innerText(), /호출어 듣기/);
+      assert.equal(await wake.locator('[data-wake-enabled]').isChecked(), false);
+      assert.ok(await released());
       await wake.locator('[data-wake-enabled]').check();
       await chat.click();
       await listening.waitFor();
@@ -714,6 +725,64 @@ const { _electron } = require('playwright-core');
       await composer.locator('[data-wake-status="wakeSpeakerError"]').waitFor();
       assert.ok(await released(), 'missing speaker model must not allow unrestricted listening');
       await settings.click();
+      // Recognition tests should run the chat matcher without saving or starting dictation.
+      const savedWake = () => JSON.parse(fs.readFileSync(path.join(profile, 'renderer-state.json'), 'utf8'))['dictation.wake.v1'];
+      const saved = savedWake();
+      const prepared = await app.evaluate(() => globalThis.preparations.length);
+      await wake.locator('[data-wake-test]').click();
+      await wake.locator('[role="alert"]').waitFor();
+      assert.ok(await released());
+      await app.evaluate(() => { globalThis.speakerUnavailable = false; });
+      const testWake = async () => {
+        await wake.locator('[data-wake-test]').click();
+        await wake.locator('[data-wake-testing]').waitFor();
+      };
+      await testWake();
+      await page.evaluate(() => { window.front = false; window.dispatchEvent(new Event('blur')); });
+      await wake.locator('[data-wake-testing]').waitFor({ state: 'hidden' });
+      assert.ok(await released());
+      await page.evaluate(() => { window.front = true; window.dispatchEvent(new Event('focus')); });
+      await wake.locator('[data-wake-testing]').waitFor();
+      await wake.locator('[data-wake-cancel]').click();
+      assert.ok(await released());
+      // Compress the listening deadline and hold the model reply past it.
+      await page.evaluate(() => {
+        window.originalTimer = window.setTimeout;
+        window.setTimeout = (fn, ms, ...args) => window.originalTimer(fn, ms === 15000 ? 2500 : ms, ...args);
+      });
+      await app.evaluate(() => { globalThis.waitForSpeaker = true; globalThis.releaseSpeaker = null; });
+      await testWake();
+      await speak();
+      await waitForMain(() => !!globalThis.releaseSpeaker);
+      await page.waitForTimeout(2600);
+      await app.evaluate(() => { globalThis.waitForSpeaker = false; globalThis.releaseSpeaker(); });
+      await wake.locator('[data-wake-result="recognized"]').waitFor();
+      await testWake();
+      await speak(true);
+      await wake.locator('[data-wake-result="phraseMiss"]').waitFor();
+      assert.ok(await released());
+      await page.evaluate(() => { window.setTimeout = window.originalTimer; });
+      await app.evaluate(() => { globalThis.speakerAnswer = 'timeout'; });
+      await testWake();
+      await speak();
+      assert.match(await wake.locator('[role="alert"]').innerText(), /시간/);
+      assert.ok(await released());
+      for (const [answer, result] of [['mismatch', 'speakerMiss'], ['retry', 'noSpeech'], ['match', 'recognized']]) {
+        await app.evaluate((_, answer) => { globalThis.speakerAnswer = answer; }, answer);
+        const checks = await app.evaluate(() => globalThis.speakerChecks.length);
+        await testWake();
+        if (result === 'recognized') {
+          await speak(true);
+          await wake.locator('[data-wake-stage="listeningAfterMiss"]').waitFor();
+          assert.equal(await app.evaluate(() => globalThis.speakerChecks.length), checks);
+        }
+        await speak();
+        await wake.locator('[data-wake-result="' + result + '"]').waitFor();
+        assert.ok(await released());
+        assert.equal(await app.evaluate(() => globalThis.speakerChecks.length), checks + 1);
+      }
+      assert.equal(savedWake(), saved);
+      assert.equal(await app.evaluate(() => globalThis.preparations.length), prepared);
       await app.evaluate(() => { globalThis.failSave = true; });
       await wake.locator('[data-wake-delete]').click();
       const alert = wake.locator('[role="alert"]');
