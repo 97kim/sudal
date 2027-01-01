@@ -29,6 +29,9 @@ const api: SudalApi = {
   platform: process.platform,
   dictation: {
     status: () => ipcRenderer.invoke(IPC.dictationStatus),
+    saveWake: value => ipcRenderer.invoke(IPC.saveWake, value),
+    speakerSetup: (id, download) => ipcRenderer.invoke(IPC.speakerSetup, id, download),
+    speakerCheck: (id, pcm, samples) => ipcRenderer.invoke(IPC.speakerCheck, id, pcm, samples),
     download: (id, model) => ipcRenderer.invoke(IPC.dictationDownload, id, model),
     onProgress: listener => {
       const handler = (_e: IpcRendererEvent, id: string, percent: number) => listener(id, percent);

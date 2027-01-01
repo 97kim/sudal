@@ -7,6 +7,7 @@ import { kvGet, kvSet } from "../kv-store";
 import { IS_MAC, isMod, sc } from "../platform";
 import { Icon } from "./Icon";
 import { hasModalDialog } from "./Modal";
+import { WakeWordStandby } from "./WakeWord";
 
 type Failure = "unsupported" | "downloadFailed" | "denied" | "microphone" | "silent" | "model" | "failed";
 type Job = { id: string; abort: AbortController; finishing?: boolean };
@@ -72,6 +73,7 @@ export function useDictation(
   const { t } = useTranslation();
   const [phase, setPhase] = useState<Phase>(idle);
   const job = useRef<Job | null>(null);
+  const composing = useRef(false);
   const selection = useRef({ value: "", start: 0, end: 0 });
   const api = window.sudal.dictation;
   const busy = ["checking", "requesting", "recording", "transcribing"].includes(phase.kind);
@@ -87,6 +89,7 @@ export function useDictation(
   }, [api]);
 
   useLayoutEffect(() => {
+    composing.current = false;
     if (!enabled) cancel();
     return cancel;
   }, [cancel, draftKey, enabled]);
@@ -135,14 +138,14 @@ export function useDictation(
     }
   };
 
-  const start = async (composing = false) => {
+  const start = async (commitComposition = false) => {
     const el = input.current;
     if (!el) return;
     const current = begin();
     if (!current) return;
     const focused = document.hasFocus();
     // 단축키로 시작할 때도 마이크 버튼 클릭처럼 IME가 마지막 글자를 먼저 확정하게 한다.
-    if (composing) {
+    if (commitComposition) {
       el.blur();
       setPhase({ kind: "checking" });
       await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
@@ -287,6 +290,15 @@ export function useDictation(
     }
   };
 
+  // 확인을 시작하기 전과 결과가 도착한 시점 모두 검색·편집·승인·한글 조합을 보호한다.
+  const canWake = () => {
+    const active = document.activeElement;
+    return !job.current && !composing.current && !hasOverlay() && !document.querySelector("[data-permission-prompt]") &&
+      (active === input.current || !active?.closest("input, textarea, [contenteditable=true], webview"));
+  };
+  const wake = enabled && draftKey && phase.kind === "idle" ? (
+    <WakeWordStandby key={draftKey} canWake={canWake} onWake={() => void start()} />
+  ) : null;
   const label = t("chat.dictation.start");
   const mic = (
     <button type="button" data-dictation-start disabled={!enabled || phase.kind === "download"}
@@ -345,5 +357,8 @@ export function useDictation(
       </>}
     </div>
   );
-  return { bar, mic, busy, recording: phase.kind === "recording", onKeyDownCapture, onKeyDown };
+  return { bar, mic, wake, busy, recording: phase.kind === "recording", onKeyDownCapture, onKeyDown,
+    onCompositionStart: () => { composing.current = true; },
+    onCompositionEnd: () => { composing.current = false; },
+  };
 }

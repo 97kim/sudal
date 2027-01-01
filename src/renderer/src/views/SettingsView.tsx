@@ -28,6 +28,7 @@ import { DICTATION_MODEL_IDS, DICTATION_MODELS } from "@shared/dictation";
 import { applyThemeMode } from "../theme";
 import { Icon } from "../components/Icon";
 import { MobileAccessSettings } from "../components/MobileAccessSettings";
+import { WakeWordSettings } from "../components/WakeWord";
 import { SchedulesSection } from "../components/SchedulesSection";
 import { ProviderLogo } from "../components/ProviderLogo";
 import sudari from "../assets/otter/idle-0.png";
@@ -648,6 +649,8 @@ function GeneralSection() {
           ))}
         </div>
       </div>
+
+      <WakeWordSettings />
 
       <div className="mb-4 rounded-lg border border-line bg-panel p-4" data-setting="theme">
         <div className="mb-1 flex items-center gap-2 font-medium">

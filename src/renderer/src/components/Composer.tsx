@@ -669,6 +669,8 @@ export function Composer({
               setCaret(e.target.selectionStart);
             }}
             onSelect={(e) => setCaret(e.currentTarget.selectionStart)}
+            onCompositionStart={dictation.onCompositionStart}
+            onCompositionEnd={dictation.onCompositionEnd}
             onKeyDown={onKeyDown}
             onPaste={onPaste}
             disabled={disabled}
@@ -833,7 +835,8 @@ export function Composer({
         </div>
       )}
       <div className="mono mt-1.5 flex justify-between gap-2 overflow-hidden whitespace-nowrap px-1 text-[10px] text-muted">
-        <span className="min-w-0 truncate">
+        <span className="flex min-w-0 items-center gap-2 truncate">
+          {dictation.wake}
           {dictation.busy ? (
             <span className="hidden @[380px]:inline">{t("chat.dictation.local")}</span>
           ) : error ? (
@@ -841,7 +844,7 @@ export function Composer({
           ) : imageLimit ? (
             <span className="text-err">{t("chat.composer.imageLimit", { count: MAX_IMAGES })}</span>
           ) : (
-            <span className="hidden @[440px]:inline">{t("chat.composer.pasteImage")}</span>
+            <span className="hidden @[440px]:first:inline">{t("chat.composer.pasteImage")}</span>
           )}
         </span>
         {dictation.busy ? (

@@ -1,16 +1,74 @@
 import { DICTATION_HZ, DICTATION_MAX_BYTES } from "@shared/dictation";
+import type { WakeClip } from "./wake-audio";
+import workletUrl from "./wake-worklet.ts?worker&url";
 
 export interface Recording {
   level(): number;
   finish(): Promise<ArrayBuffer>;
 }
 
-/** 사용자가 시작한 뒤에만 호출한다. 취소가 권한 승인보다 먼저 와도 뒤늦게 열린 마이크를 닫는다. */
-export async function startRecording(signal: AbortSignal, interrupted: () => void): Promise<Recording> {
+async function openMicrophone(signal: AbortSignal) {
+  signal.throwIfAborted();
   const stream = await navigator.mediaDevices.getUserMedia({
     audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
     video: false,
   });
+  // 권한 창을 기다리는 동안 탭을 나갔을 수도 있다.
+  if (signal.aborted) {
+    for (const track of stream.getTracks()) track.stop();
+    signal.throwIfAborted();
+  }
+  return stream;
+}
+
+/** 후보가 완성될 때만 호출어 특징과 선택적인 화자 확인용 파형을 받는다. */
+export async function listenForWakeWord(signal: AbortSignal, speaker: boolean,
+  onPhrase: (clip: WakeClip) => void, interrupted: () => void) {
+  const stream = await openMicrophone(signal);
+  let context: AudioContext | undefined;
+  let worklet: AudioWorkletNode | undefined;
+  let closed = false;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    signal.removeEventListener("abort", close);
+    if (worklet) {
+      worklet.onprocessorerror = null;
+      worklet.port.close();
+      worklet.disconnect();
+    }
+    for (const track of stream.getTracks()) {
+      track.onended = null;
+      track.stop();
+    }
+    void context?.close();
+  };
+  try {
+    signal.throwIfAborted();
+    signal.addEventListener("abort", close, { once: true });
+    for (const track of stream.getAudioTracks()) track.onended = interrupted;
+    context = new AudioContext({ sampleRate: DICTATION_HZ });
+    if (context.sampleRate !== DICTATION_HZ) throw new Error("Unexpected sample rate");
+    await context.audioWorklet.addModule(workletUrl);
+    if (signal.aborted) return;
+    if (context.state === "suspended") await context.resume();
+    if (signal.aborted) return;
+    worklet = new AudioWorkletNode(context, "sudal-wake", {
+      numberOfOutputs: 0, channelCount: 1, channelCountMode: "explicit", processorOptions: { speaker },
+    });
+    worklet.onprocessorerror = interrupted;
+    worklet.port.onmessage = ({ data }: MessageEvent<WakeClip & { at: number }>) => {
+      if (!signal.aborted && context && context.currentTime - data.at < 1) onPhrase(data);
+    };
+    context.createMediaStreamSource(stream).connect(worklet);
+  } catch (error) {
+    close();
+    throw error;
+  }
+}
+
+export async function startRecording(signal: AbortSignal, interrupted: () => void): Promise<Recording> {
+  const stream = await openMicrophone(signal);
   let context: AudioContext | undefined;
   const close = () => {
     for (const track of stream.getTracks()) track.stop();

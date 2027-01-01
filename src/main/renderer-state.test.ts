@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { RendererState, RENDERER_STATE_VALUE_MAX } from "./renderer-state";
@@ -50,4 +50,35 @@ test("RendererState: 초안 폴더를 읽을 수 없어도 기존 상태는 불�
   writeFileSync(join(dir, "editor-drafts"), "not a directory");
   new RendererState(dir).set("editorTabs.v1", "목록");
   assert.deepEqual(new RendererState(dir).load(), { "editorTabs.v1": "목록" });
+});
+
+test("호출어를 끄거나 삭제할 때 저장이 실패해도 이전 대기 설정을 다시 켜지 않는다", t => {
+  const dir = mkdtempSync(join(tmpdir(), "sudal-wake-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const key = "dictation.wake.v1";
+  const samples = Array(3).fill(Array(20).fill(Array(19).fill(1)));
+  const enabled = JSON.stringify({ enabled: true, samples });
+  const disabled = JSON.stringify({ enabled: false, samples });
+  const state = new RendererState(dir);
+  for (const bad of ["{", "null", '{"enabled":true,"samples":[]}']) {
+    assert.ok(state.saveWake(enabled));
+    assert.equal(state.saveWake(bad), false);
+    assert.equal(JSON.parse(readFileSync(join(dir, "renderer-state.json"), "utf8"))[key], enabled);
+    assert.equal(new RendererState(dir).load()[key], disabled);
+  }
+  for (const change of [disabled, null]) {
+    assert.ok(state.saveWake(enabled));
+    assert.equal(new RendererState(dir).load()[key], enabled);
+    // 임시 파일을 쓸 수 없게 만든다.
+    const tmp = join(dir, `renderer-state.json.${process.pid}.tmp`);
+    mkdirSync(tmp);
+    assert.equal(state.saveWake(change), false);
+    assert.equal(state.load()[key], disabled);
+    assert.equal(new RendererState(dir).load()[key], disabled);
+    rmSync(tmp, { recursive: true });
+    assert.ok(state.saveWake(change));
+    assert.equal(new RendererState(dir).load()[key], change ?? undefined);
+  }
+  state.set(key, enabled);
+  assert.equal(state.load()[key], undefined);
 });

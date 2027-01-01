@@ -224,6 +224,17 @@ function serviceFixture(t: TestContext, gpu = true, autoReady = true) {
   return { service, workers, pcm, submit, devices };
 }
 
+test("화자 확인 요청이 진행 중인 받아쓰기를 취소하지 않는다", async t => {
+  const { service, workers, submit } = serviceFixture(t);
+  await service.prepare("record", "turbo");
+  const pending = submit("record");
+  assert.equal(await service.speakerSetup("setup", false), false);
+  assert.equal(await service.speakerCheck("speaker", new Float32Array(DICTATION_HZ).fill(0.1).buffer, []), "failed");
+  assert.equal(workers[0].child.kills, 0);
+  workers[0].child.emit("message", "완료");
+  assert.deepEqual(await pending, { text: "완료" });
+});
+
 test("다운로드가 끝나면 기존 파일도 100%를 알리고, 별도 초기화 때까지 워커를 시작하지 않는다", async t => {
   const { service, workers } = serviceFixture(t);
   let transferred!: AbortSignal;

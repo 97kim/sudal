@@ -1,8 +1,11 @@
+import { speakerBinding } from "./speaker-binding";
 import { createRequire } from "node:module";
+import { safeStorage } from "electron";
+import { validSpeakerRequest, verifySpeaker } from "./speaker";
 import { release } from "node:os";
 import {
   DICTATION_HZ, DICTATION_MAX_BYTES, DICTATION_SECONDS, isDictationModel,
-  type DictationInitResult, type DictationLanguage, type DictationModelId, type DictationResult, type DictationStatus,
+  type DictationInitResult, type DictationLanguage, type DictationModelId, type DictationResult, type DictationStatus, type SpeakerResult,
 } from "@shared/dictation";
 import { DictationModel } from "./dictation-model";
 import { startWorker, type DictationWorker } from "./dictation-process";
@@ -34,6 +37,7 @@ export class Dictation {
   private current?: { id: string; abort: AbortController };
   private prepared?: Preparation;
   private readonly models: Record<DictationModelId, DictationModel>;
+  private readonly speaker: DictationModel;
   private legacySmall: boolean;
   private readonly cpuOnly = new Set<DictationModelId>();
   private readonly needsSetup = new Set<DictationModelId>();
@@ -44,6 +48,7 @@ export class Dictation {
     private readonly spawn = startWorker,
     private readonly useGpu = process.platform === "darwin" && process.arch === "arm64",
   ) {
+    this.speaker = new DictationModel(dataDir, "speaker");
     this.models = {
       small: new DictationModel(dataDir, "small"),
       balanced: new DictationModel(dataDir, "balanced"),
@@ -58,7 +63,7 @@ export class Dictation {
   }
 
   cleanupInterruptedDownloads() {
-    return Promise.all(Object.values(this.models).map(model => model.cleanupInterruptedDownloads()));
+    return Promise.all([...Object.values(this.models), this.speaker].map(model => model.cleanupInterruptedDownloads()));
   }
 
   shutdown() {
@@ -173,6 +178,30 @@ export class Dictation {
     }
     signal.throwIfAborted();
     return result;
+  }
+
+  speakerSetup(id: string, download: boolean): Promise<boolean> {
+    const pending = this.run(id, async signal => {
+      if (!safeStorage.isEncryptionAvailable()) return false;
+      createRequire(import.meta.url).resolve(speakerBinding());
+      // 모델은 등록을 요청한 경우에만 받는다. 대기 중에는 네트워크를 사용하지 않는다.
+      if (download) await this.speaker.download(AbortSignal.any([signal, AbortSignal.timeout(120_000)]), () => {});
+      return await this.speaker.ready() && !signal.aborted;
+    }).catch(() => false);
+    this.downloads.add(pending);
+    return pending.finally(() => this.downloads.delete(pending));
+  }
+
+  async speakerCheck(id: string, pcm: ArrayBuffer, samples: string[]): Promise<SpeakerResult> {
+    if (!validSpeakerRequest(pcm, samples)) return "retry";
+    try {
+      return await this.run<SpeakerResult>(id, async signal => {
+        if (!await this.speaker.ready() || !safeStorage.isEncryptionAvailable()) return "failed";
+        return verifySpeaker(this.speaker.path, pcm, samples, signal);
+      });
+    } catch {
+      return "failed";
+    }
   }
 
   download(id: string, progress: (percent: number) => void, model: DictationModelId): Promise<boolean> {

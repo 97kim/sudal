@@ -22,15 +22,25 @@ const FILES = {
   },
 } satisfies Record<DictationModelId, { file: string; sha256: string }>;
 
+const SPEAKER = {
+  file: "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx",
+  bytes: 28_281_165,
+  sha256: "53cab20ba8f2eb2f6e2d89ecc18e88ef3222169b61b4419cbc13666744a4574b",
+};
+
 export class DictationModel {
   readonly path: string;
   private verified?: string;
   private cleanup?: Promise<void>;
 
-  constructor(dataDir: string, id: DictationModelId, private readonly model: { url: string; bytes: number; sha256: string } = {
+  constructor(dataDir: string, id: DictationModelId | "speaker", private readonly model: { url: string; bytes: number; sha256: string } = id === "speaker" ? {
+    url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/" + SPEAKER.file,
+    bytes: SPEAKER.bytes,
+    sha256: SPEAKER.sha256,
+  } : {
     url: BASE + FILES[id].file, bytes: DICTATION_MODELS[id].bytes, sha256: FILES[id].sha256,
   }) {
-    this.path = join(dataDir, "dictation", FILES[id].file);
+    this.path = join(dataDir, "dictation", id === "speaker" ? SPEAKER.file : FILES[id].file);
   }
 
   hasExpectedSize(): boolean {
