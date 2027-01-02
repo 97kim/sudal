@@ -2,10 +2,11 @@ import { createHash, randomUUID } from "node:crypto";
 import { createReadStream, statSync } from "node:fs";
 import { mkdir, open, readdir, rename, rm, stat } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import { DICTATION_MODELS, type DictationModelId } from "@shared/dictation";
+import { DICTATION_MODELS, tinyLanguage, type DictationModelId } from "@shared/dictation";
 
 // 모델 주소, 버전, 크기와 SHA-256 모두 고정한다. renderer는 URL이나 파일 경로를 넘기지 않는다.
 const BASE = "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/";
+const TINY_BASE = "https://raw.githubusercontent.com/dkaraush/tinyasr/82df8aaa266baacd80f54f80459028dd24e55b31/models/";
 const PART_SUFFIX = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}\.part$/i;
 const FILES = {
   small: {
@@ -19,6 +20,14 @@ const FILES = {
   turbo: {
     file: "ggml-large-v3-turbo-q5_0.bin",
     sha256: "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",
+  },
+  tinyKo: {
+    file: "ko.tzf.gz",
+    sha256: "90628502ceb88b0d06f7d47a0d01f2a2c5be7ff5df940050c8a58837396a24f0",
+  },
+  tinyEn: {
+    file: "en-es-it-pt.tzf.gz",
+    sha256: "7f2dcfcf16abd076769291aff538afa48ae08697c1ec69b90c7b9896f28b2e20",
   },
 } satisfies Record<DictationModelId, { file: string; sha256: string }>;
 
@@ -38,7 +47,7 @@ export class DictationModel {
     bytes: SPEAKER.bytes,
     sha256: SPEAKER.sha256,
   } : {
-    url: BASE + FILES[id].file, bytes: DICTATION_MODELS[id].bytes, sha256: FILES[id].sha256,
+    url: (tinyLanguage(id) ? TINY_BASE : BASE) + FILES[id].file, bytes: DICTATION_MODELS[id].bytes, sha256: FILES[id].sha256,
   }) {
     this.path = join(dataDir, "dictation", id === "speaker" ? SPEAKER.file : FILES[id].file);
   }

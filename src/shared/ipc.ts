@@ -244,6 +244,8 @@ export const IPC = {
   dictationDownload: "dictation:download",
   dictationProgress: "dictation:progress",
   dictationInitialize: "dictation:initialize",
+  dictationChunk: "dictation:chunk",
+  dictationPartial: "dictation:partial",
   dictationPrepare: "dictation:prepare",
   dictationTranscribe: "dictation:transcribe",
   dictationCancel: "dictation:cancel",
@@ -917,6 +919,8 @@ export interface SudalApi {
     download(id: string, model: DictationModelId): Promise<boolean>;
     onProgress(listener: (id: string, percent: number) => void): () => void;
     initialize(id: string, model: DictationModelId): Promise<DictationInitResult>;
+    chunk(id: string, pcm: ArrayBuffer): void;
+    onPartial(listener: (id: string, text: string) => void): () => void;
     prepare(id: string, model: DictationModelId): void;
     transcribe(id: string, pcm: ArrayBuffer, language: DictationLanguage, model: DictationModelId): Promise<DictationResult>;
     cancel(id: string): void;

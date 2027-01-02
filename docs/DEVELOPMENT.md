@@ -187,6 +187,10 @@ CLI 를 붙일 때는 그 값을 준다(`SUDAL_USERDATA=$PWD/userdata`). 스크�
 `node e2e/check-dictation.cjs --speaker model.onnx 등록1.wav 등록2.wav 등록3.wav 같은사람.wav 다른사람.wav`로 실제 화자 모델을 검사한다. 앱과 같은 모델과 같은 호출어를 말한 다섯 파일을 준비한다. 테스트는 한글 경로의 임시 프로필을 사용하고 모델을 다운로드하지 않는다. `SUDAL_E2E_ASAR`를 빌드한 `app.asar`의 경로로 지정하면 패키지 내부 코드로 실행한다. 릴리즈 빌드에서는 `node e2e/check-speaker-package.cjs`가 대상 OS에서 패키지의 네이티브 모듈 로딩과 특징 데이터 암복호화를 검사한다.
 
 `node e2e/check-dictation.cjs /path/to/ggml-small-q5_1.bin /path/to/ko.wav`로 실행하면 같은 테스트에서 실제 인식 모듈을 쓴다. 모델은 `src/main/dictation-model.ts`에 등록된 원래 파일 이름(`ggml-small-q5_1.bin`, `ggml-small-q8_0.bin`, `ggml-large-v3-turbo-q5_0.bin`)을 유지한다. 테스트가 파일 이름으로 모델을 고른다. 음성은 “음성”이 들어 있는 한국어 문장을 사용한다.
+
+TinyASR은 `node e2e/check-dictation.cjs /path/to/ko.tzf.gz /path/to/ko.wav` 또는 `node e2e/check-dictation.cjs /path/to/en-es-it-pt.tzf.gz /path/to/en.wav`로 검사한다. 한국어는 “음성”, 영어는 “speech”가 들어 있는 문장을 사용한다. 녹음 중 미리보기가 나타나는지, 확정 전에는 초안이 그대로인지 확인한다.
+`src/main/tinyasr/`의 엔진과 무음 감지 모델은 [TinyASR 원본](https://github.com/dkaraush/tinyasr/tree/82df8aaa266baacd80f54f80459028dd24e55b31)의 `web/tinyasr.wasm`, `models/silero_vad.onnx.gz`를 그대로 사용한다. 업데이트할 때는 C API 버전, `tinyasr.test.ts`의 해시, 언어 모델 다운로드 주소와 크기·해시, `build/dictation-notices.txt`를 함께 확인한다.
+
 Mac에서 Windows 패키지를 빌드할 때는 `yarn install --frozen-lockfile`로 받은 Yarn 1 캐시에서 Windows용 모듈을 가져온다.
 
 스크립트는 한국어 화면의 글자로 요소를 찾는다. 새 userData 는 macOS 언어를 따라가므로, 한국어가 아닌 환경에서는 먼저

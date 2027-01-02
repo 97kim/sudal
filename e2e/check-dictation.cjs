@@ -1,5 +1,5 @@
 // Run after build. Web Audio provides a virtual microphone, never a hardware device.
-// Optional: pass a local Whisper model (original ggml filename) and a Korean WAV.
+// Optional: pass a Whisper or TinyASR model (original filename) and a WAV containing 음성 or speech.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -13,12 +13,15 @@ const { _electron } = require('playwright-core');
   const [model, wav] = speaker ? [] : process.argv.slice(2);
   assert.equal(Boolean(model), Boolean(wav), 'Pass both a model and a WAV, or neither');
   const models = {
+    tinyKo: ['ko.tzf.gz', 'TinyASR KO', 38],
+    tinyEn: ['en-es-it-pt.tzf.gz', 'TinyASR EN', 32],
     small: ['ggml-small-q5_1.bin', 'Whisper Small Q5', 190],
     balanced: ['ggml-small-q8_0.bin', 'Whisper Small Q8', 264],
     turbo: ['ggml-large-v3-turbo-q5_0.bin', 'Whisper Large v3 Turbo', 574],
   };
   const modelId = model ? Object.keys(models).find(id => models[id][0] === path.basename(model)) : 'turbo';
   assert.ok(modelId, 'Unknown model filename');
+  const streaming = modelId.startsWith('tiny');
   const repo = path.resolve(__dirname, '..');
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), speaker ? '수달 화자-' : 'sudal-dictation-'));
   const home = path.join(profile, 'home');
@@ -53,6 +56,8 @@ const { _electron } = require('playwright-core');
     globalThis.speakerSetups = [];
     globalThis.speakerChecks = [];
     const pending = new Map();
+    globalThis.chunkBytes = 0;
+    ipcMain.on('dictation:chunk', (_, id, pcm) => { globalThis.chunkBytes += pcm.byteLength; });
     ipcMain.on('dictation:prepare', (_, id, model) => globalThis.preparations.push({ id, model }));
     ipcMain.on('dictation:cancel', (_, id) => {
       globalThis.cancellations.push(id);
@@ -245,7 +250,7 @@ const { _electron } = require('playwright-core');
       const card = page.locator('[data-setting="dictation-model"]');
       const choices = card.locator('input');
       await card.waitFor();
-      assert.equal(await choices.count(), 3);
+      assert.equal(await choices.count(), Object.keys(models).length);
       for (const [, name, mb] of Object.values(models)) {
         assert.ok((await card.innerText()).includes(name));
         assert.ok((await card.innerText()).includes(mb + ' MB'));
@@ -342,7 +347,17 @@ const { _electron } = require('playwright-core');
     const preparation = await recording();
     assert.equal(preparation.model, modelId);
     assert.ok(await input.evaluate(el => el.readOnly));
-    assert.equal(await composer.locator('select').evaluate(el => getComputedStyle(el).textAlignLast), 'center');
+    if (streaming) {
+      assert.equal(await composer.locator('select').count(), 0);
+      await page.waitForFunction(() => {
+        const live = document.querySelector('[data-dictation-live]');
+        return live && !live.querySelector('span') && live.textContent.length > 0;
+      });
+      assert.equal(await input.inputValue(), draft);
+      console.log('Live', await composer.locator('[data-dictation-live]').innerText());
+    } else {
+      assert.equal(await composer.locator('select').evaluate(el => getComputedStyle(el).textAlignLast), 'center');
+    }
     assert.match(await composer.innerText(), /2:00/);
     assert.doesNotMatch(await composer.innerText(), /전송/);
     if (wav) await page.evaluate(() => window.ended);
@@ -355,7 +370,7 @@ const { _electron } = require('playwright-core');
     const result = await input.inputValue();
     if (wav) {
       console.log('Transcript', result);
-      assert.match(result, /^첫 문장\. .*음성.* 끝\.$/);
+      assert.match(result, modelId === 'tinyEn' ? /^첫 문장\. .*speech.* 끝\.$/i : /^첫 문장\. .*음성.* 끝\.$/);
     } else {
       assert.equal(result, '첫 문장. 음성 입력 끝.');
       const [call] = await app.evaluate(() => globalThis.calls);
@@ -795,6 +810,24 @@ const { _electron } = require('playwright-core');
       await chat.click();
       await switchTo('tab-a');
       assert.equal(await input.inputValue(), '승인 대기 음성 입력');
+      assert.ok(await released());
+
+      // Keep the audio thread recording while the renderer is busy, then finish
+      // before the renderer can handle any of the queued PCM messages.
+      await chooseModel('tinyKo');
+      await app.evaluate(() => { globalThis.ready = 'tinyKo'; });
+      await start.click();
+      await phase('recording');
+      const before = await waitForMain(() => globalThis.chunkBytes);
+      await finish.evaluate(button => {
+        const end = performance.now() + 400;
+        while (performance.now() < end) { /* simulate a busy UI thread */ }
+        button.click();
+      });
+      await idle();
+      const call = await app.evaluate(() => globalThis.calls.at(-1));
+      assert.equal(call.language, 'ko');
+      assert.ok(call.bytes >= before + 0.2 * 16000 * 2, 'Queued audio was truncated at finish');
       assert.ok(await released());
     } else {
       assert.deepEqual(await page.evaluate(id =>

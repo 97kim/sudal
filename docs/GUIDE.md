@@ -107,12 +107,13 @@ Choose a model under **Settings → General → Voice typing model**. You can sw
 
 - **Whisper Small Q8** (about 264 MB) balances speed and accuracy. This is the default for new installations.
 - **Whisper Large v3 Turbo** (about 574 MB) prioritizes accuracy. Transcription can take longer.
-- **Whisper Small Q5** (about 190 MB) is the smallest download. If you already have it, it stays selected after the update.
+- **Whisper Small Q5** (about 190 MB) is the smallest Whisper download. If you already have it, it stays selected after the update.
+- **TinyASR KO** (about 38 MB) recognizes Korean and **TinyASR EN** (about 32 MB) recognizes English. A live preview appears below the recording controls. The text can change as you speak. Only the final transcript goes into your draft when you stop recording.
 
-Sudal loads the model when recording starts. On Apple Silicon, Sudal uses the GPU first. If GPU processing fails, Sudal retries the same recording on the CPU.
+Sudal loads the model when recording starts. On Apple Silicon, Whisper uses the GPU first. If GPU processing fails, Sudal retries the same recording on the CPU.
 
-- While recording, choose Korean, English, or Auto-detect. Sudal remembers your choice.
-- Click **Insert** or press **Enter** to stop recording and insert the text at the cursor or replace your selection. After two minutes, recording stops and transcription starts automatically.
+- With Whisper, choose Korean, English, or Auto-detect while recording. Each TinyASR model has a fixed language. Your Whisper language setting is preserved.
+- Click **Insert** or press **Enter** to stop recording and insert the text at the cursor or replace your selection. After two minutes, Sudal stops recording and inserts the final transcript automatically.
 - Press **Esc** or click **×** to cancel a recording. Switching tabs or leaving the app while recording also cancels it. To cancel a model download, click **×**.
 - If a permission request appears while recording, **Enter** and **Esc** still control voice typing. Click the buttons on the request to allow or deny it.
 
