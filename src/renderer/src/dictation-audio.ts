@@ -1,5 +1,6 @@
-import { DICTATION_HZ, DICTATION_MAX_BYTES } from "@shared/dictation";
+import { DICTATION_CHUNK_BYTES, DICTATION_HZ, DICTATION_MAX_BYTES } from "@shared/dictation";
 import type { WakeClip } from "./wake-audio";
+import pcmUrl from "./pcm-worklet.ts?worker&url";
 import workletUrl from "./wake-worklet.ts?worker&url";
 
 export interface Recording {
@@ -24,10 +25,22 @@ async function openMicrophone(signal: AbortSignal) {
 /** 후보가 완성될 때만 호출어 특징과 선택적인 화자 확인용 파형을 받는다. */
 export async function listenForWakeWord(signal: AbortSignal, speaker: boolean,
   onPhrase: (clip: WakeClip) => void, interrupted: () => void) {
+  await capture<WakeClip & { at: number }>(signal, interrupted, workletUrl, "sudal-wake", { speaker },
+    (clip, context) => { if (context.currentTime - clip.at < 1) onPhrase(clip); });
+}
+
+async function capture<T>(signal: AbortSignal, interrupted: () => void, url: string, name: string,
+  options: object, receive: (data: T, context: AudioContext) => void) {
   const stream = await openMicrophone(signal);
   let context: AudioContext | undefined;
   let worklet: AudioWorkletNode | undefined;
   let closed = false;
+  const stopTracks = () => {
+    for (const track of stream.getTracks()) {
+      track.onended = null;
+      track.stop();
+    }
+  };
   const close = () => {
     if (closed) return;
     closed = true;
@@ -37,10 +50,7 @@ export async function listenForWakeWord(signal: AbortSignal, speaker: boolean,
       worklet.port.close();
       worklet.disconnect();
     }
-    for (const track of stream.getTracks()) {
-      track.onended = null;
-      track.stop();
-    }
+    stopTracks();
     void context?.close();
   };
   try {
@@ -49,25 +59,72 @@ export async function listenForWakeWord(signal: AbortSignal, speaker: boolean,
     for (const track of stream.getAudioTracks()) track.onended = interrupted;
     context = new AudioContext({ sampleRate: DICTATION_HZ });
     if (context.sampleRate !== DICTATION_HZ) throw new Error("Unexpected sample rate");
-    await context.audioWorklet.addModule(workletUrl);
-    if (signal.aborted) return;
+    await context.audioWorklet.addModule(url);
+    signal.throwIfAborted();
     if (context.state === "suspended") await context.resume();
-    if (signal.aborted) return;
-    worklet = new AudioWorkletNode(context, "sudal-wake", {
-      numberOfOutputs: 0, channelCount: 1, channelCountMode: "explicit", processorOptions: { speaker },
+    signal.throwIfAborted();
+    worklet = new AudioWorkletNode(context, name, {
+      numberOfOutputs: 0, channelCount: 1, channelCountMode: "explicit", processorOptions: options,
     });
     worklet.onprocessorerror = interrupted;
-    worklet.port.onmessage = ({ data }: MessageEvent<WakeClip & { at: number }>) => {
-      if (!signal.aborted && context && context.currentTime - data.at < 1) onPhrase(data);
+    worklet.port.onmessage = ({ data }: MessageEvent<T>) => {
+      if (!closed && context) receive(data, context);
     };
     context.createMediaStreamSource(stream).connect(worklet);
+    return { close, stopTracks, port: worklet.port };
   } catch (error) {
     close();
     throw error;
   }
 }
 
-export async function startRecording(signal: AbortSignal, interrupted: () => void): Promise<Recording> {
+// 미리보기와 확정에 같은 PCM을 사용한다. 마지막 100ms 미만도 확정할 때 포함한다.
+async function startStreaming(signal: AbortSignal, interrupted: () => void, send: (pcm: ArrayBuffer) => void): Promise<Recording> {
+  const samples = new Int16Array(DICTATION_MAX_BYTES / 2);
+  const frames = DICTATION_CHUNK_BYTES / 2;
+  let count = 0;
+  let level = 0;
+  let drained: (() => void) | undefined;
+  const { close, stopTracks, port } = await capture<Float32Array | null>(signal, interrupted, pcmUrl, "sudal-pcm", {}, input => {
+    if (input === null) return drained?.();
+    let energy = 0;
+    for (const sample of input) {
+      if (count >= samples.length) break;
+      energy += sample * sample;
+      samples[count++] = Math.max(-32768, Math.min(32767, sample * 32768));
+      if (count % frames === 0) send(samples.slice(count - frames, count).buffer);
+    }
+    level = Math.min(1, Math.sqrt(energy / input.length) * 8);
+  });
+  return {
+    level: () => level,
+    async finish() {
+      signal.throwIfAborted();
+      // 마이크는 즉시 끄고, 같은 포트에서 종료 응답보다 먼저 도착하는 PCM까지 받는다.
+      stopTracks();
+      try {
+        await new Promise<void>(resolve => {
+          const done = () => {
+            clearTimeout(timer);
+            signal.removeEventListener("abort", done);
+            resolve();
+          };
+          const timer = setTimeout(done, 1000); // 오디오 장치가 멈춰도 확정을 막지 않는다.
+          drained = done;
+          signal.addEventListener("abort", done, { once: true });
+          port.postMessage("finish");
+        });
+        signal.throwIfAborted();
+        return samples.slice(0, count).buffer;
+      } finally {
+        close();
+      }
+    },
+  };
+}
+
+export async function startRecording(signal: AbortSignal, interrupted: () => void, send?: (pcm: ArrayBuffer) => void): Promise<Recording> {
+  if (send) return startStreaming(signal, interrupted, send);
   const stream = await openMicrophone(signal);
   let context: AudioContext | undefined;
   const close = () => {

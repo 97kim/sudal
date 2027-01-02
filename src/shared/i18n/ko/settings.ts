@@ -59,8 +59,10 @@ export const settings = {
     title: "음성 인식 모델",
     description: "음성은 이 기기에서 처리합니다. 새 모델은 채팅에서 마이크를 누른 뒤 다운로드할 수 있습니다. 이미 받은 모델은 다시 사용할 수 있습니다.",
     options: {
-      small: "기존 모델 · 용량이 가장 작아요",
+      small: "기존 모델 · 가벼운 Whisper",
       balanced: "속도와 정확도의 균형",
+      tinyKo: "한국어 · 실시간 미리보기",
+      tinyEn: "영어 · 실시간 미리보기",
       turbo: "정확도 우선 · 시간이 더 걸려요",
     },
   },

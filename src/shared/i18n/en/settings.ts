@@ -61,8 +61,10 @@ export const settings: DeepPartial<typeof ko> = {
     title: "Voice typing model",
     description: "Audio stays on this device. Click the microphone in chat to download a new model. You can switch back to a downloaded model at any time.",
     options: {
-      small: "Original model · smallest download",
+      small: "Original model · smallest Whisper",
       balanced: "Balanced speed and accuracy",
+      tinyKo: "Korean · live preview",
+      tinyEn: "English · live preview",
       turbo: "Higher accuracy · slower transcription",
     },
   },

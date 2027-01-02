@@ -2391,7 +2391,12 @@ function registerIpc() {
   ipcMain.handle(IPC.dictationInitialize, (e, id, model) =>
     isMainFrame(e) ? dictation.initialize(id, model) : "failed");
   ipcMain.on(IPC.dictationPrepare, (e, id, model) => {
-    if (isMainFrame(e)) void dictation.prepare(id, model);
+    if (isMainFrame(e)) void dictation.prepare(id, model, text => {
+      if (!e.sender.isDestroyed()) e.sender.send(IPC.dictationPartial, id, text);
+    });
+  });
+  ipcMain.on(IPC.dictationChunk, (e, id, pcm) => {
+    if (isMainFrame(e)) dictation.chunk(id, pcm);
   });
   ipcMain.handle(IPC.dictationTranscribe, (e, id, pcm, language, model) =>
     isMainFrame(e) ? dictation.transcribe(id, pcm, language, model) : { error: "failed" });

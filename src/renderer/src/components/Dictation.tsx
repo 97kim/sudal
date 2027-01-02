@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyEvent, type RefObject } from "react";
 import { flushSync } from "react-dom";
 import { useTranslation } from "react-i18next";
-import { DICTATION_MODELS, DICTATION_SECONDS, type DictationLanguage, type DictationModelId } from "@shared/dictation";
+import { DICTATION_MODELS, DICTATION_SECONDS, tinyLanguage, type DictationLanguage, type DictationModelId } from "@shared/dictation";
 import { startRecording, type Recording } from "../dictation-audio";
 import { kvGet, kvSet } from "../kv-store";
 import { IS_MAC, isMod, sc } from "../platform";
@@ -38,6 +38,23 @@ function language(): DictationLanguage {
   const saved = kvGet(LANGUAGE);
   if (saved === "ko" || saved === "en" || saved === "auto") return saved;
   return document.documentElement.lang === "ko" ? "ko" : "en";
+}
+
+function LiveTranscript({ id }: { id: string }) {
+  const { t } = useTranslation();
+  const [text, setText] = useState("");
+  const box = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => window.sudal.dictation.onPartial((job, value) => {
+    if (job === id) setText(value);
+  }), [id]);
+  useLayoutEffect(() => {
+    if (box.current) box.current.scrollTop = box.current.scrollHeight;
+  }, [text]);
+  return (
+    <div data-dictation-live ref={box} className="max-h-20 min-w-0 basis-full overflow-y-auto break-words px-1 text-sm leading-5">
+      {text || <span className="text-muted">{t("chat.dictation.live")}</span>}
+    </div>
+  );
 }
 
 function Meter({ audio, started }: { audio: Recording; started: number }) {
@@ -169,7 +186,7 @@ export function useDictation(
       setPhase({ kind: "requesting" });
       const audio = await startRecording(current.abort.signal, () => {
         if (job.current === current) fail("microphone");
-      });
+      }, tinyLanguage(model) ? pcm => api.chunk(current.id, pcm) : undefined);
       if (job.current !== current) return;
       if (document.hidden || (focused && !document.hasFocus())) return fail("microphone");
       api.prepare(current.id, model);
@@ -188,7 +205,7 @@ export function useDictation(
     try {
       const pcm = await phase.audio.finish();
       if (job.current !== current) return;
-      const result = await api.transcribe(current.id, pcm, language(), phase.model);
+      const result = await api.transcribe(current.id, pcm, tinyLanguage(phase.model) ?? language(), phase.model);
       if (job.current !== current) return;
       if ("error" in result) {
         job.current = null;
@@ -315,23 +332,26 @@ export function useDictation(
       <Icon name="x" size={16} />
     </button>
   );
+  const fixed = phase.kind === "recording" ? tinyLanguage(phase.model) : undefined;
   const bar = phase.kind === "idle" ? null : (
     <div data-dictation={phase.kind} data-dictation-busy={busy || undefined} className="mx-3 mb-2.5 flex min-h-9 flex-wrap items-center gap-2 rounded-lg bg-panel-2 px-2 py-1.5 text-xs text-fg">
       {phase.kind === "recording" ? <>
         <span className="size-2 shrink-0 rounded-full bg-err" />
         <span role="status" className="sr-only @[380px]:not-sr-only">{t("chat.dictation.listening")}</span>
         <Meter audio={phase.audio} started={phase.started} />
+        {fixed ? <span className="rounded bg-panel px-2 py-1">{t(`settings.language.options.${fixed}.label`)}</span> :
         <select className="rounded bg-panel px-1 py-1 text-xs [text-align-last:center]" defaultValue={language()} aria-label={t("chat.dictation.language")}
           onChange={e => { kvSet(LANGUAGE, e.target.value); input.current?.focus(); }}>
           <option value="ko">{t("settings.language.options.ko.label")}</option>
           <option value="en">{t("settings.language.options.en.label")}</option>
           <option value="auto">{t("chat.dictation.auto")}</option>
-        </select>
+        </select>}
         {close}
         <button type="button" data-dictation-finish className={`${primary} flex items-center gap-1`} onClick={() => { input.current?.focus(); void finish(); }}
           title={t("chat.dictation.finishHint")} aria-label={t("chat.dictation.finish")}>
           <Icon name="check" size={15} /><span className="hidden @[360px]:inline">{t("chat.dictation.finish")}</span>
         </button>
+        {fixed && <LiveTranscript key={phase.id} id={phase.id} />}
       </> : <>
         <Icon name={phase.kind === "error" ? "alert" : "mic"} size={15} className={phase.kind === "error" ? "text-err" : "text-muted"} />
         <div className="min-w-[90px] flex-1 leading-5" role={phase.kind === "error" ? "alert" : "status"}>

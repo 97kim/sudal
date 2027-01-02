@@ -12,8 +12,9 @@ function forkWorker() {
   });
 }
 
-// 워커 하나가 모델 하나와 녹음 한 건만 처리한다. 녹음을 끝내기 전에는 음성을 보내지 않는다.
-export function startWorker(model: string, useGpu: boolean, child = forkWorker()) {
+// 워커 하나가 모델 하나와 녹음 한 건만 처리한다. TinyASR만 녹음 중에 음성을 받는다.
+export function startWorker(model: string, useGpu: boolean, child = forkWorker(), tiny?: "ko" | "en") {
+  let partial: ((text: string) => void) | undefined;
   let started = false;
   let settled = false;
   let stage: "loading" | "idle" | "sent" = "loading";
@@ -39,7 +40,12 @@ export function startWorker(model: string, useGpu: boolean, child = forkWorker()
     clearTimeout(timer);
     stage = "idle";
     markReady(true);
-    child.once("message", text => {
+    child.on("message", text => {
+      if (settled) return;
+      if (tiny && typeof text?.partial === "string") {
+        if (stage === "idle") partial?.(text.partial);
+        return;
+      }
       if (typeof text !== "string") return cancel();
       finish(text ? { text } : { error: "silent" });
     });
@@ -49,7 +55,7 @@ export function startWorker(model: string, useGpu: boolean, child = forkWorker()
     // spawn 전에는 kill()이 실패한다. 이미 취소됐다면 모델도 로드하지 않는다.
     if (settled) return child.kill();
     try {
-      child.postMessage({ model, useGpu });
+      child.postMessage(tiny ? { model, useGpu, tiny } : { model, useGpu });
     } catch {
       cancel();
     }
@@ -58,6 +64,19 @@ export function startWorker(model: string, useGpu: boolean, child = forkWorker()
     cancel,
     ready,
     get stage() { return stage; },
+    push(chunk: ArrayBuffer, listener: (text: string) => void) {
+      if (!tiny || settled) return;
+      partial = listener;
+      // ready를 기다리는 동안 들어온 조각들도 마지막 transcribe보다 먼저 전달한다.
+      void ready.then(ok => {
+        if (!ok || settled || stage !== "idle") return;
+        try {
+          child.postMessage({ chunk });
+        } catch {
+          cancel();
+        }
+      });
+    },
     async transcribe(pcm: ArrayBuffer, language: DictationLanguage) {
       if (await ready && !settled) {
         timer = setTimeout(cancel, useGpu ? GPU_TIMEOUT : CPU_TIMEOUT).unref();

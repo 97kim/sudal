@@ -4,7 +4,7 @@ import { safeStorage } from "electron";
 import { validSpeakerRequest, verifySpeaker } from "./speaker";
 import { release } from "node:os";
 import {
-  DICTATION_HZ, DICTATION_MAX_BYTES, DICTATION_SECONDS, isDictationModel,
+  DICTATION_CHUNK_BYTES, DICTATION_HZ, DICTATION_MAX_BYTES, DICTATION_SECONDS, isDictationModel, tinyLanguage,
   type DictationInitResult, type DictationLanguage, type DictationModelId, type DictationResult, type DictationStatus, type SpeakerResult,
 } from "@shared/dictation";
 import { DictationModel } from "./dictation-model";
@@ -27,6 +27,9 @@ interface Preparation {
   model: DictationModelId;
   timer: NodeJS.Timeout;
   worker?: DictationWorker;
+  chunks: ArrayBuffer[];
+  bytes: number;
+  partial: (text: string) => void;
 }
 
 function validId(id: string) {
@@ -45,7 +48,8 @@ export class Dictation {
 
   constructor(
     dataDir: string,
-    private readonly spawn = startWorker,
+    private readonly spawn = (path: string, gpu: boolean, model: DictationModelId) =>
+      startWorker(path, gpu, undefined, tinyLanguage(model)),
     private readonly useGpu = process.platform === "darwin" && process.arch === "arm64",
   ) {
     this.speaker = new DictationModel(dataDir, "speaker");
@@ -53,6 +57,8 @@ export class Dictation {
       small: new DictationModel(dataDir, "small"),
       balanced: new DictationModel(dataDir, "balanced"),
       turbo: new DictationModel(dataDir, "turbo"),
+      tinyKo: new DictationModel(dataDir, "tinyKo"),
+      tinyEn: new DictationModel(dataDir, "tinyEn"),
     };
     // 시작할 때 190MB를 읽지 않고 파일 종류와 크기만 확인한다. 첫 사용 때 해시도 검증한다.
     this.legacySmall = this.models.small.hasExpectedSize();
@@ -84,38 +90,53 @@ export class Dictation {
 
   async status(model: DictationModelId): Promise<DictationStatus> {
     if (!isDictationModel(model)) return "unsupported";
-    // arm64 프리빌드의 LC_BUILD_VERSION 최소 버전은 macOS 15 (Darwin 24)이다.
-    if (process.platform === "darwin" && parseInt(release(), 10) < 24) return "unsupported";
-    try {
-      createRequire(import.meta.url).resolve(`@fugood/node-whisper-${process.platform}-${process.arch}`);
-    } catch {
-      return "unsupported";
+    if (!tinyLanguage(model)) {
+      // arm64 프리빌드의 LC_BUILD_VERSION 최소 버전은 macOS 15 (Darwin 24)이다.
+      if (process.platform === "darwin" && parseInt(release(), 10) < 24) return "unsupported";
+      try {
+        createRequire(import.meta.url).resolve(`@fugood/node-whisper-${process.platform}-${process.arch}`);
+      } catch {
+        return "unsupported";
+      }
     }
     if (!await this.models[model].ready()) return "missing";
     return this.needsSetup.has(model) ? "needsSetup" : "ready";
   }
 
   private gpuFor(model: DictationModelId) {
-    return this.useGpu && !this.cpuOnly.has(model);
+    return !tinyLanguage(model) && this.useGpu && !this.cpuOnly.has(model);
   }
 
-  async prepare(id: string, model: DictationModelId) {
+  async prepare(id: string, model: DictationModelId, onPartial?: (text: string) => void) {
     if (!validId(id) || !isDictationModel(model) || this.current || this.prepared) return;
     const pending: Preparation = {
-      id, model,
+      id, model, chunks: [], bytes: 0,
+      partial: text => { if (this.prepared === pending) onPartial?.(text); },
       timer: setTimeout(() => this.takePrepared(id)?.worker?.cancel(), (DICTATION_SECONDS + 15) * 1000).unref(),
     };
     this.prepared = pending;
     try {
       const selected = this.models[model];
       if (await selected.ready() && this.prepared === pending) {
-        pending.worker = this.spawn(selected.path, this.gpuFor(model));
+        pending.worker = this.spawn(selected.path, this.gpuFor(model), model);
+        for (const chunk of pending.chunks) pending.worker.push(chunk, pending.partial);
+        pending.chunks.length = 0;
         return;
       }
     } catch {
       // 준비 전에 실패하면 녹음이 끝났을 때 새 워커로 처리한다.
     }
     if (this.prepared === pending) this.takePrepared(id);
+  }
+
+  chunk(id: string, pcm: ArrayBuffer) {
+    const pending = this.prepared;
+    if (!pending || pending.id !== id || !tinyLanguage(pending.model) ||
+        !(pcm instanceof ArrayBuffer) || pcm.byteLength !== DICTATION_CHUNK_BYTES ||
+        pending.bytes + pcm.byteLength > DICTATION_MAX_BYTES) return;
+    pending.bytes += pcm.byteLength;
+    if (pending.worker) pending.worker.push(pcm, pending.partial);
+    else pending.chunks.push(pcm);
   }
 
   private takePrepared(id?: string) {
@@ -153,7 +174,7 @@ export class Dictation {
     const attempt = async (gpu: boolean, worker?: DictationWorker) => {
       signal.throwIfAborted();
       try {
-        worker ??= this.spawn(this.models[model].path, gpu);
+        worker ??= this.spawn(this.models[model].path, gpu, model);
         signal.addEventListener("abort", worker.cancel, { once: true });
         return await task(worker);
       } catch {
@@ -241,7 +262,10 @@ export class Dictation {
       if (!isDictationModel(model) || (prepared && prepared.model !== model) ||
           !(pcm instanceof ArrayBuffer) || pcm.byteLength > DICTATION_MAX_BYTES || pcm.byteLength % 2 ||
           (language !== "ko" && language !== "en" && language !== "auto")) return { error: "failed" };
-      if (!hasSpeech(new Int16Array(pcm))) return { error: "silent" };
+      // TinyASR은 내장 VAD가 작은 목소리도 판별한다. 빈 녹음과 완전한 무음만 미리 거른다.
+      const samples = new Int16Array(pcm);
+      const audible = tinyLanguage(model) ? samples.some(sample => sample !== 0) : hasSpeech(samples);
+      if (!audible) return { error: "silent" };
       return await this.run<DictationResult>(id, async signal => {
         if (!await this.models[model].ready()) return { error: "model" };
         const result = await this.withWorker(model, signal, async worker => {

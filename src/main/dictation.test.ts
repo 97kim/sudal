@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setImmediate as flush } from "node:timers/promises";
-import { DICTATION_HZ, DICTATION_MAX_BYTES, DICTATION_MODELS, DICTATION_MODEL_IDS, isDictationModel, type DictationModelId } from "@shared/dictation";
+import { DICTATION_CHUNK_BYTES, tinyLanguage, DICTATION_HZ, DICTATION_MAX_BYTES, DICTATION_MODELS, DICTATION_MODEL_IDS, isDictationModel, type DictationModelId } from "@shared/dictation";
 import { Dictation } from "./dictation";
 import { startWorker } from "./dictation-process";
 import { DictationModel } from "./dictation-model";
@@ -147,7 +147,7 @@ test("종료 시 취소한 다운로드의 비동기 파일 정리까지 기다�
   assert.equal(service.shutdown(), undefined);
 });
 
-function workerFixture(model = "dummy", useGpu = false) {
+function workerFixture(model = "dummy", useGpu = false, tiny?: "ko" | "en") {
   const messages: unknown[] = [];
   const child = Object.assign(new EventEmitter(), {
     pid: undefined, stderr: null, stdout: null,
@@ -155,9 +155,9 @@ function workerFixture(model = "dummy", useGpu = false) {
     kill() { this.kills++; return true; },
     postMessage(message: unknown) { messages.push(message); },
   });
-  const config = { model, useGpu };
+  const config = tiny ? { model, useGpu, tiny } : { model, useGpu };
   const data = { pcm: new ArrayBuffer(16), language: "ko" as const };
-  const worker = startWorker(model, useGpu, child);
+  const worker = startWorker(model, useGpu, child, tiny);
   const submit = () => worker.transcribe(data.pcm, data.language);
   return { child, config, data, messages, worker, submit };
 }
@@ -210,8 +210,8 @@ test("녹음 도중 모델이 준비돼도 입력을 확정하기 전에는 음�
 function serviceFixture(t: TestContext, gpu = true, autoReady = true) {
   t.mock.method(DictationModel.prototype, "ready", async () => true);
   const workers: ReturnType<typeof workerFixture>[] = [];
-  const service = new Dictation(tmpdir(), (path, useGpu) => {
-    const item = workerFixture(path, useGpu);
+  const service = new Dictation(tmpdir(), (path, useGpu, model) => {
+    const item = workerFixture(path, useGpu, tinyLanguage(model));
     workers.push(item);
     item.child.emit("spawn");
     if (autoReady) item.child.emit("message", true);
@@ -223,6 +223,114 @@ function serviceFixture(t: TestContext, gpu = true, autoReady = true) {
   const devices = () => workers.map(({ config }) => config.useGpu);
   return { service, workers, pcm, submit, devices };
 }
+
+test("TinyASR은 준비 전부터 조각 순서를 유지하고 확정·취소 이후 임시 결과를 버린다", async t => {
+  const { service, workers, submit, pcm } = serviceFixture(t, true, false);
+  const live: string[] = [];
+  const first = new ArrayBuffer(DICTATION_CHUNK_BYTES), second = first.slice(0);
+  new Int16Array(second)[0] = 123;
+  const preparing = service.prepare("a", "tinyKo", text => live.push(text));
+  service.chunk("wrong", first);
+  service.chunk("a", new ArrayBuffer(2));
+  service.chunk("a", first);
+  await preparing;
+  const { config, child, messages } = workers[0];
+  assert.equal(config.useGpu, false);
+  assert.equal(config.tiny, "ko");
+  service.chunk("a", second);
+  assert.deepEqual(messages, [config]);
+  child.emit("message", true);
+  await flush();
+  assert.deepEqual(messages, [config, { chunk: first }, { chunk: second }]);
+  child.emit("message", { partial: "음" });
+  child.emit("message", { partial: "음성" });
+  const pending = submit("a", "tinyKo");
+  child.emit("message", { partial: "늦은" });
+  await flush();
+  assert.deepEqual(messages.at(-1), { pcm, language: "en" });
+  child.emit("message", "음성 입력");
+  assert.deepEqual(await pending, { text: "음성 입력" });
+
+  await service.prepare("b", "tinyEn", text => live.push(text));
+  const next = workers[1];
+  assert.equal(next.config.tiny, "en");
+  next.child.emit("message", true);
+  service.chunk("b", first);
+  await flush();
+  service.cancel("b");
+  next.child.emit("message", { partial: "late" });
+  assert.deepEqual(live, ["음", "음성"]);
+  assert.equal(next.child.kills, 1);
+});
+
+test("TinyASR 로딩 중 확정해도 대기 중인 조각이 전체 PCM보다 먼저 전달된다", async t => {
+  const { service, workers, pcm, submit } = serviceFixture(t, false, false);
+  await service.prepare("a", "tinyEn");
+  const chunk = pcm.slice(0, DICTATION_CHUNK_BYTES);
+  service.chunk("a", chunk);
+  const pending = submit("a", "tinyEn");
+  await flush();
+  const { child, config, messages } = workers[0];
+  assert.deepEqual(messages, [config]);
+  child.emit("message", true);
+  await flush();
+  assert.deepEqual(messages, [config, { chunk }, { pcm, language: "en" }]);
+  child.emit("message", "done");
+  assert.deepEqual(await pending, { text: "done" });
+});
+
+test("TinyASR 스트리밍 워커가 종료되면 새 워커에 녹음 전체를 한 번만 보낸다", async t => {
+  const { service, workers, pcm, submit } = serviceFixture(t);
+  await service.prepare("a", "tinyEn");
+  service.chunk("a", pcm.slice(0, DICTATION_CHUNK_BYTES));
+  await flush();
+  workers[0].child.emit("message", { partial: "early" });
+  workers[0].child.emit("exit", 1);
+  const pending = submit("a", "tinyEn");
+  await flush();
+  const { child, config, messages } = workers[1];
+  assert.deepEqual(messages, [config, { pcm, language: "en" }]);
+  child.emit("message", "complete");
+  assert.deepEqual(await pending, { text: "complete" });
+});
+
+test("TinyASR은 완전 무음만 건너뛰고 작은 목소리의 확정은 내장 VAD에 맡긴다", async t => {
+  const { service, workers } = serviceFixture(t);
+  assert.deepEqual(await service.transcribe("s", new ArrayBuffer(32000), "ko", "tinyKo"), { error: "silent" });
+  assert.equal(workers.length, 0);
+  const quiet = new Int16Array(DICTATION_HZ).fill(100).buffer;
+  const live: string[] = [];
+  await service.prepare("q", "tinyKo", text => live.push(text));
+  service.chunk("q", quiet.slice(0, DICTATION_CHUNK_BYTES));
+  await flush();
+  workers[0].child.emit("message", { partial: "작은" });
+  const pending = service.transcribe("q", quiet, "ko", "tinyKo");
+  await flush();
+  workers[0].child.emit("message", "작은 소리");
+  assert.deepEqual(live, ["작은"]);
+  assert.deepEqual(await pending, { text: "작은 소리" });
+});
+
+test("Whisper 모듈이 없는 환경에서도 TinyASR은 사용할 수 있다", async t => {
+  const { service } = serviceFixture(t);
+  const arch = Object.getOwnPropertyDescriptor(process, "arch")!;
+  try {
+    Object.defineProperty(process, "arch", { value: "without-whisper" });
+    assert.equal(await service.status("turbo"), "unsupported");
+    assert.equal(await service.status("tinyKo"), "ready");
+    assert.equal(await service.status("tinyEn"), "ready");
+  } finally {
+    Object.defineProperty(process, "arch", arch);
+  }
+});
+
+test("Whisper에는 녹음 중 조각을 보내지 않는다", async t => {
+  const { service, workers } = serviceFixture(t);
+  await service.prepare("a", "balanced");
+  service.chunk("a", new ArrayBuffer(DICTATION_CHUNK_BYTES));
+  await flush();
+  assert.deepEqual(workers[0].messages, [workers[0].config]);
+});
 
 test("화자 확인 요청이 진행 중인 받아쓰기를 취소하지 않는다", async t => {
   const { service, workers, submit } = serviceFixture(t);
